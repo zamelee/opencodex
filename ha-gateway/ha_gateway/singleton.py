@@ -18,6 +18,10 @@ def _lock_path() -> str:
 def acquire() -> bool:
     """拿到锁返回 True；已有实例在跑返回 False。"""
     global _handle, _lock_file
+    # Release self-check runs a freshly built EXE beside the live instance.
+    # Keep that test-only bypass out of the normal startup path.
+    if os.environ.get("HA_GATEWAY_RELEASE_TEST") == "1":
+        return True
     if sys.platform == "win32":
         import ctypes
 

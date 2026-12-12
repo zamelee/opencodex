@@ -3,6 +3,8 @@ __pycache__/
 tmp/
 build/
 dist/
+build-next/
+dist-next/
 *.spec
 *.db
 .venv/

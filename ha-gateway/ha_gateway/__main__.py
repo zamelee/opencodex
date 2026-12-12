@@ -57,11 +57,14 @@ def main() -> int:
         # pystray 回调在自己的线程里，sys.exit 不安全，直接退进程
         os._exit(0)
 
-    tray = Tray(app, show, quit_all)
-    try:
-        tray.start()
-    except Exception:
-        pass
+    # Release smoke tests run beside the live instance and should not create
+    # an extra tray icon while they are being exercised.
+    if os.environ.get("HA_GATEWAY_RELEASE_TEST") != "1":
+        tray = Tray(app, show, quit_all)
+        try:
+            tray.start()
+        except Exception:
+            pass
 
     print(f"{APP_NAME} · {APP_TAGLINE} 已启动：{url}", flush=True)
 
