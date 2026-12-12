@@ -180,6 +180,12 @@ def test_web_ui_and_api():
                         assert out["key"].startswith("sk_own_")
                     async with sess.get(base + "/api/events") as r:
                         assert r.status == 200
+                    async with sess.get(base + "/api/flow?since=0") as r:
+                        assert r.status == 200
+                        flow = await r.json()
+                        assert "metrics" in flow
+                        assert "events" in flow
+                        assert isinstance(flow["last_seq"], int)
                     async with sess.delete(base + "/api/upstreams/" + uid) as r:
                         assert r.status == 200
             finally:

@@ -269,6 +269,87 @@ def test_stream_passthrough():
     asyncio.run(run())
 
 
+def test_streaming_metrics_lifecycle():
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            up = FakeUpstream("s")
+            await up.start()
+            try:
+                app = await _make_app(d, [up], 10918)
+                app.start()
+                try:
+                    headers = {
+                        "authorization": f"Bearer {app._test_key}",
+                        "x-fake-stream": "1",
+                        "accept": "text/event-stream",
+                    }
+                    async with aiohttp.ClientSession() as sess:
+                        async with sess.post(
+                            "http://127.0.0.1:10918/v1/responses",
+                            json={"stream": True},
+                            headers=headers,
+                        ) as resp:
+                            assert resp.status == 200
+                            await resp.content.read(1)
+                            await asyncio.sleep(0.02)
+                            snap = app.gateway.metrics.snapshot(["u0"])
+                            assert snap["upstreams"]["u0"]["inflight"] == 0, snap
+                            assert snap["upstreams"]["u0"]["streaming"] == 1, snap
+                            assert snap["gateway"]["streaming"] == 1, snap
+                            await resp.read()
+                    snap = app.gateway.metrics.snapshot(["u0"])
+                    assert snap["upstreams"]["u0"]["streaming"] == 0, snap
+                    assert snap["gateway"]["streaming"] == 0, snap
+                    assert snap["gateway"]["inflight"] == 0, snap
+                    kinds = [e["kind"] for e in app.gateway.metrics.flow_events_since(0)]
+                    assert kinds == ["stream", "done"], kinds
+                finally:
+                    app.stop()
+                    app.storage.close()
+                    await asyncio.sleep(0.2)
+            finally:
+                await up.stop()
+
+    asyncio.run(run())
+
+
+def test_stream_request_with_json_response_stays_non_streaming():
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            up = FakeUpstream("json")
+            await up.start()
+            try:
+                app = await _make_app(d, [up], 10918)
+                app.start()
+                try:
+                    async with aiohttp.ClientSession() as sess:
+                        async with sess.post(
+                            "http://127.0.0.1:10918/v1/responses",
+                            json={"stream": True},
+                            headers={
+                                "authorization": f"Bearer {app._test_key}",
+                            },
+                        ) as resp:
+                            assert resp.status == 200
+                            assert resp.content_type == "application/json"
+                            await resp.read()
+                    snap = app.gateway.metrics.snapshot(["u0"])
+                    assert snap["upstreams"]["u0"]["streaming"] == 0, snap
+                    assert snap["gateway"]["streaming"] == 0, snap
+                    kinds = [
+                        e["kind"] for e in app.gateway.metrics.flow_events_since(0)
+                    ]
+                    assert kinds == ["done"], kinds
+                finally:
+                    app.stop()
+                    app.storage.close()
+                    await asyncio.sleep(0.2)
+            finally:
+                await up.stop()
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

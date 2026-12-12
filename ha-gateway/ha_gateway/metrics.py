@@ -38,16 +38,32 @@ class Metrics:
         self._down_events: deque = deque()
         self._down_ttfb: deque = deque(maxlen=200)
         self._up_errors: dict[str, int] = defaultdict(int)
+        # inflight 保持"到首包为止"的原语义；streaming 单独覆盖整个回包周期。
+        self._up_streaming: dict[str, int] = defaultdict(int)
+        self._client_inflight: dict[str, int] = defaultdict(int)
+        self._client_streaming: dict[str, int] = defaultdict(int)
+        self._down_streaming = 0
+        # 轻量增量事件给网页短轮询，避免为了动画反复取完整状态。
+        self._flow_seq = 0
+        self._flow_events: deque = deque(maxlen=200)
 
     # ---------- 采集 ----------
 
-    def downstream_start(self) -> None:
+    def downstream_start(self, client_id: str = "") -> None:
         with self._lock:
             self._down_inflight += 1
+            if client_id:
+                self._client_inflight[client_id] += 1
 
-    def downstream_end(self, ttfb_ms: float | None = None) -> None:
+    def downstream_end(
+        self, ttfb_ms: float | None = None, client_id: str = ""
+    ) -> None:
         with self._lock:
             self._down_inflight = max(0, self._down_inflight - 1)
+            if client_id:
+                self._client_inflight[client_id] = max(
+                    0, self._client_inflight.get(client_id, 0) - 1
+                )
             now = time.monotonic()
             self._down_events.append(now)
             if ttfb_ms is not None:
@@ -57,6 +73,13 @@ class Metrics:
     def upstream_start(self, upstream_id: str) -> None:
         with self._lock:
             self._up_inflight[upstream_id] += 1
+
+    def upstream_abort(self, upstream_id: str) -> None:
+        """连接阶段被取消：只回收在途计数，不记延迟、也不计错误。"""
+        with self._lock:
+            self._up_inflight[upstream_id] = max(
+                0, self._up_inflight.get(upstream_id, 0) - 1
+            )
 
     def upstream_end(
         self,
@@ -76,6 +99,76 @@ class Metrics:
             if not ok:
                 self._up_errors[upstream_id] += 1
 
+    def streaming_start(self, upstream_id: str, client_id: str = "") -> None:
+        with self._lock:
+            self._down_streaming += 1
+            self._up_streaming[upstream_id] += 1
+            if client_id:
+                self._client_streaming[client_id] += 1
+            self._record_flow_locked("stream", upstream_id, client_id)
+
+    def streaming_end(
+        self,
+        upstream_id: str,
+        client_id: str = "",
+        *,
+        ok: bool = True,
+        kind: str = "",
+        reason: str = "",
+    ) -> None:
+        with self._lock:
+            self._down_streaming = max(0, self._down_streaming - 1)
+            self._up_streaming[upstream_id] = max(
+                0, self._up_streaming.get(upstream_id, 0) - 1
+            )
+            if client_id:
+                self._client_streaming[client_id] = max(
+                    0, self._client_streaming.get(client_id, 0) - 1
+                )
+            self._record_flow_locked(
+                kind or ("done" if ok else "fail"), upstream_id, client_id, reason
+            )
+
+    def flow_event(
+        self, kind: str, upstream_id: str = "", client_id: str = "", reason: str = ""
+    ) -> None:
+        with self._lock:
+            self._record_flow_locked(kind, upstream_id, client_id, reason)
+
+    def _record_flow_locked(
+        self, kind: str, upstream_id: str, client_id: str = "", reason: str = ""
+    ) -> None:
+        self._flow_seq += 1
+        self._flow_events.append(
+            {
+                "seq": self._flow_seq,
+                "ts": time.time(),
+                "kind": kind,
+                "upstream": upstream_id,
+                "client": client_id,
+                "reason": reason,
+            }
+        )
+
+    def flow_events_since(self, seq: int, limit: int = 100) -> list[dict]:
+        events, _ = self.flow_since(seq, limit)
+        return events
+
+    def flow_since(self, seq: int, limit: int = 100) -> tuple[list[dict], int]:
+        """Return pending events and the matching cursor in one locked read.
+
+        Reading events and the cursor separately can lose an event that arrives
+        between the two calls: the client would advance past an event it never
+        received.
+        """
+        with self._lock:
+            out = [e for e in self._flow_events if e["seq"] > seq]
+            return out[-limit:], self._flow_seq
+
+    def flow_seq(self) -> int:
+        with self._lock:
+            return self._flow_seq
+
     def _trim(self, dq: deque) -> None:
         cutoff = time.monotonic() - self.window_s
         while dq and dq[0] < cutoff:
@@ -83,7 +176,11 @@ class Metrics:
 
     # ---------- 快照 ----------
 
-    def snapshot(self, upstream_ids: list[str] | None = None) -> dict:
+    def snapshot(
+        self,
+        upstream_ids: list[str] | None = None,
+        client_ids: list[str] | None = None,
+    ) -> dict:
         with self._lock:
             now = time.monotonic()
             win = max(1.0, self.window_s)
@@ -94,16 +191,30 @@ class Metrics:
                 ttfb = list(self._up_ttfb.get(uid, deque()))
                 ups[uid] = {
                     "inflight": self._up_inflight.get(uid, 0),
+                    "streaming": self._up_streaming.get(uid, 0),
                     "rps": round(len(events) / win, 2),
                     "p95_ms": _percentile(ttfb, 0.95),
                     "errors": self._up_errors.get(uid, 0),
+                }
+            clients = {}
+            ids = client_ids if client_ids is not None else list(self._client_inflight)
+            for cid in ids:
+                inflight = self._client_inflight.get(cid, 0)
+                streaming = self._client_streaming.get(cid, 0)
+                clients[cid] = {
+                    "inflight": inflight,
+                    "waiting": max(0, inflight - streaming),
+                    "streaming": streaming,
                 }
             down_events = list(self._down_events)
             return {
                 "window_s": self.window_s,
                 "upstreams": ups,
+                "clients": clients,
                 "gateway": {
                     "inflight": self._down_inflight,
+                    "streaming": self._down_streaming,
+                    "waiting": max(0, self._down_inflight - self._down_streaming),
                     "rps": round(len(down_events) / win, 2),
                     "p95_ms": _percentile(list(self._down_ttfb), 0.95),
                 },
@@ -118,3 +229,9 @@ class Metrics:
             self._down_events.clear()
             self._down_ttfb.clear()
             self._up_errors.clear()
+            self._up_streaming.clear()
+            self._client_inflight.clear()
+            self._client_streaming.clear()
+            self._down_streaming = 0
+            self._flow_seq = 0
+            self._flow_events.clear()

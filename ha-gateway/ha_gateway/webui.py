@@ -37,8 +37,10 @@ def _local_ips() -> list[str]:
 
 
 def _state(app) -> dict:
+    all_ups = app.upstreams()
+    all_keys = app.storage.list_client_keys()
     ups = []
-    for u in app.upstreams():
+    for u in all_ups:
         st = app.health.state(u.id)
         ups.append(
             {
@@ -58,12 +60,13 @@ def _state(app) -> dict:
                 "consecutive_fail": st.consecutive_fail,
             }
         )
-    keys = [
-        {"id": k.id, "label": k.label, "key": k.key}
-        for k in app.storage.list_client_keys()
-    ]
+    keys = [{"id": k.id, "label": k.label, "key": k.key} for k in all_keys]
     s = app.settings
-    metrics = app.gateway.metrics.snapshot([u.id for u in app.upstreams()])
+    client_ids = [k.id for k in all_keys]
+    metrics = app.gateway.metrics.snapshot(
+        [u.id for u in all_ups],
+        client_ids,
+    )
     return {
         "upstreams": ups,
         "keys": keys,
@@ -72,6 +75,8 @@ def _state(app) -> dict:
             "protocol": s.protocol,
             "listen_host": s.listen_host,
             "listen_port": s.listen_port,
+            "web_host": s.web_host,
+            "web_port": s.web_port,
             "max_switches_per_request": s.max_switches_per_request,
             "max_switches_per_minute": s.max_switches_per_minute,
             "min_residency_s": s.min_residency_s,
@@ -124,6 +129,23 @@ def build_web_app(app) -> web.Application:
     async def get_events(request):
         limit = int(request.query.get("limit", 200))
         return web.json_response(app.events.recent(limit))
+
+    async def get_flow(request):
+        try:
+            since = max(0, int(request.query.get("since", 0)))
+        except ValueError:
+            since = 0
+        metrics = app.gateway.metrics
+        # 2Hz 轮询不再额外读上游/Key 表；前端只按 topology owner 取对应指标。
+        snap = metrics.snapshot()
+        events, last_seq = metrics.flow_since(since, 300)
+        return web.json_response(
+            {
+                "metrics": snap,
+                "events": events,
+                "last_seq": last_seq,
+            }
+        )
 
     async def get_usage(request):
         """用量历史统计（按天 / 按上游）。"""
@@ -361,6 +383,7 @@ def build_web_app(app) -> web.Application:
     routes.get("/{name}")(static_file)
     routes.get("/api/state")(get_state)
     routes.get("/api/events")(get_events)
+    routes.get("/api/flow")(get_flow)
     routes.get("/api/usage")(get_usage)
     routes.post("/api/upstreams")(add_upstream)
     routes.put("/api/upstreams/{id}")(update_upstream)

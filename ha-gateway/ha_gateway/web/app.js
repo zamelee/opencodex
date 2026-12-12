@@ -12,6 +12,13 @@ let activeUpstream = null;    // 拓扑里当前活跃的上游 id
 let selected = null;          // {kind:"upstream"|"key"|"gw", id}
 let draft = null;             // 当前对象的草稿
 let logSeen = 0;
+const MAX_LOG_LINES = 600;    // 日志窗格只保留最近一段，避免 DOM 无限增长
+let flowSeen = 0;             // /api/flow 的增量游标
+let flowReady = false;        // 首次请求只对齐游标，不回放历史事件
+let flowLoading = false;      // 防止短轮询重叠导致同一事件消费两次
+let lastFlowMetrics = null;   // 拓扑重建后立即恢复当前流量动画
+let stateLoading = false;
+let eventsLoading = false;
 let nodePos = {};             // 节点 id -> {x,y}
 let lastStateSig = "";        // 上一次 /api/state 的指纹，用于跳过无谓重绘
 let pendingPanel = false;     // 编辑中状态变了，等用户松手后再刷新右侧面板
@@ -217,8 +224,17 @@ function pushLog(level, message) {
   msg.appendChild(highlightChannels(message));
   line.appendChild(msg);
   body.appendChild(line);
+  trimLog();
   if ($("#logFollow").checked) body.scrollTop = body.scrollHeight;
 }
+
+function trimLog() {
+  const body = $("#logBody");
+  while (body.childElementCount > MAX_LOG_LINES) {
+    body.removeChild(body.firstElementChild);
+  }
+}
+
 function jsonH() {
   return { "Content-Type": "application/json" };
 }
@@ -226,38 +242,46 @@ function jsonH() {
 // ---------- 状态 ----------
 
 async function loadState() {
-  const next = await api("/api/state");
-  // 状态没变就别重绘：避免每 2 秒把 DOM 拆一遍
-  // （这会让元素拾取抓不到目标、界面闪烁、输入焦点丢失）
-  // 流量指标每轮都在变，不能进签名——否则等于每 2 秒重绘整张拓扑图
-  const sig = JSON.stringify(Object.assign({}, next, { metrics: null }));
-  const changed = sig !== lastStateSig;
-  lastStateSig = sig;
-  STATE = next;
-  if (changed) {
-    renderTop();
-    renderTopology();
-  }
-  // 指标单独走数据球通道，与拓扑渲染解耦
-  flowDriver.sync(next.metrics);
-  if (!isEditing()) {
-    if (changed || pendingPanel) {
-      pendingPanel = false;
-      rebuildDraft();
-      renderPanels();
+  if (document.hidden || stateLoading) return;
+  stateLoading = true;
+  try {
+    const next = await api("/api/state");
+    // 状态没变就别重绘：避免每 2 秒把 DOM 拆一遍
+    // （这会让元素拾取抓不到目标、界面闪烁、输入焦点丢失）
+    // 流量指标每轮都在变，不能进签名——否则等于每 2 秒重绘整张拓扑图
+    const sig = JSON.stringify(Object.assign({}, next, { metrics: null }));
+    const changed = sig !== lastStateSig;
+    lastStateSig = sig;
+    STATE = next;
+    if (changed) {
+      renderTop();
+      renderTopology();
     }
-  } else if (changed) {
-    pendingPanel = true;
-  }
-  // 用量统计单独拉：15 秒一次就够，不必跟着 2 秒一次的状态轮询
-  if (!usageCache || Date.now() - usageFetchedAt > 15000) {
-    usageFetchedAt = Date.now();
-    api("/api/usage?days=7")
-      .then((u) => {
-        usageCache = u;
-        if (!draft) renderPanels();
-      })
-      .catch(() => {});
+    // 动画走 /api/flow 的短轮询；只有 flow 接口还没成功时才用 state 兜底。
+    if (!flowReady) flowDriver.sync(next.metrics);
+    if (!isEditing()) {
+      if (changed || pendingPanel) {
+        pendingPanel = false;
+        rebuildDraft();
+        renderPanels();
+      }
+    } else if (changed) {
+      pendingPanel = true;
+    }
+    // 用量统计单独拉：15 秒一次就够，不必跟着 2 秒一次的状态轮询
+    if (!usageCache || Date.now() - usageFetchedAt > 15000) {
+      usageFetchedAt = Date.now();
+      api("/api/usage?days=7")
+        .then((u) => {
+          usageCache = u;
+          if (!draft) renderPanels();
+        })
+        .catch(() => {});
+    }
+  } catch (e) {
+    // 瞬时断线由下一次轮询恢复，避免把控制台刷满未处理异常。
+  } finally {
+    stateLoading = false;
   }
 }
 
@@ -544,13 +568,29 @@ function renderWires(svg, edges) {
     );
     // 颜色只表达健康态，"当前活跃"用线宽强调，
     // 免得把降级通道画成一条健康的蓝线。
-    p.setAttribute("class", wireClass(e));
+    const cls = wireClass(e);
+    if (p.getAttribute("class") !== cls) p.setAttribute("class", cls);
     svg.appendChild(p); // 已存在的子节点只是移动，不重建
   });
   for (let i = edges.length; i < wirePool.length; i++) wirePool[i].remove();
   wireEdges = edges.map((e, i) => ({ ...e, path: wirePool[i] }));
   flowSystem.setPaths(wireEdges, svg);
   flowSystem.refreshHeat();
+  // 拓扑可能在 /api/flow 首次成功之后才渲染；用最近一次快照补同步。
+  if (lastFlowMetrics) flowDriver.sync(lastFlowMetrics);
+}
+
+function applyActiveUpstream(nextId) {
+  if (nextId === activeUpstream) return;
+  const prev = activeUpstream;
+  activeUpstream = nextId;
+  for (const edge of wireEdges) {
+    if (edge.kind !== "up" || (edge.owner !== prev && edge.owner !== nextId)) continue;
+    const cls = wireClass(edge);
+    if (edge.path && edge.path.getAttribute("class") !== cls) {
+      edge.path.setAttribute("class", cls);
+    }
+  }
 }
 
 function wireClass(e) {
@@ -2235,20 +2275,32 @@ function closeDrawer() {
 // ---------- 日志 ----------
 
 async function loadEvents() {
-  const evs = await api("/api/events?limit=200");
-  const body = $("#logBody");
-  evs.forEach((e) => {
-    if (e.ts * 1000 <= logSeen) return;
-    logSeen = e.ts * 1000;
-    const line = el("div");
-    line.appendChild(el("span", "ts", "[" + fmtTs(e.ts) + "] "));
-    const msg = el("span", e.level);
-    msg.appendChild(document.createTextNode(e.level.toUpperCase().padEnd(5) + " "));
-    msg.appendChild(highlightChannels(e.message, e.detail));
-    line.appendChild(msg);
-    body.appendChild(line);
-  });
-  if ($("#logFollow").checked) body.scrollTop = body.scrollHeight;
+  if (document.hidden || eventsLoading) return;
+  eventsLoading = true;
+  try {
+    const evs = await api("/api/events?limit=200");
+    const body = $("#logBody");
+    let routed = null;
+    evs.forEach((e) => {
+      if (e.kind === "route_active") routed = e.detail;
+      if (e.ts * 1000 <= logSeen) return;
+      logSeen = e.ts * 1000;
+      const line = el("div");
+      line.appendChild(el("span", "ts", "[" + fmtTs(e.ts) + "] "));
+      const msg = el("span", e.level);
+      msg.appendChild(document.createTextNode(e.level.toUpperCase().padEnd(5) + " "));
+      msg.appendChild(highlightChannels(e.message, e.detail));
+      line.appendChild(msg);
+      body.appendChild(line);
+    });
+    trimLog();
+    if ($("#logFollow").checked) body.scrollTop = body.scrollHeight;
+    if (routed) applyActiveUpstream(routed);
+  } catch (e) {
+    // 下一次轮询继续尝试。
+  } finally {
+    eventsLoading = false;
+  }
 }
 
 function fmtTs(ts) {
@@ -2399,34 +2451,165 @@ const flowSystem = (() => {
   const MIN_SPACING = 36;    // 同一条线上两个球的最小间距（px）
   const RADIUS = 5.5; // 基础半径；实际按线的粗细放大
   const SPEED = 110;         // px/s
-  const FADE_MS = 300;
+  const EXIT_MS = 420;
+  const FLASH_MS = 110;
   const MAX_DELTA = 50;      // 帧间隔截断，避免从后台切回来时球突然跳一大段
 
   let svg = null;
   let layer = null;
+  let streamLayer = null;
   const balls = [];
+  const streams = new Map(); // edgeId -> {halo, core, count}
+  const exits = [];          // 正在收束的流体
+  const pulses = [];         // 失败/取消的即时闪点
+  const pendingExit = new Map(); // edgeId -> {kind, at}
   let edges = []; // 当前这一帧的连线（edgeId -> path 元素）
   const lastHeat = new Map();
   let rafId = 0;
   let lastTime = null;
+  let idleFrames = 0;
   let enabled = true;        // 用户开关（顶栏「动画」）
   let speedMul = 1;          // 用户速度滑块
   let destroyed = false;
 
   const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 
+  function hasTransientMotion() {
+    if (exits.length || pulses.length) return true;
+    for (const ball of balls) {
+      if (ball.state !== "pooled") return true;
+    }
+    return false;
+  }
+
+  function hasMotion() {
+    if (streams.size) {
+      for (const rec of streams.values()) {
+        if (rec.count > 0) return true;
+      }
+    }
+    return hasTransientMotion();
+  }
+
   function ensureLayer(targetSvg) {
     if (targetSvg) svg = targetSvg;
     if (!svg) return null;
+    if (!streamLayer) {
+      streamLayer = document.createElementNS(SVG_NS, "g");
+      streamLayer.setAttribute("class", "stream-layer");
+      streamLayer.setAttribute("aria-hidden", "true");
+    }
     if (!layer) {
       layer = document.createElementNS(SVG_NS, "g");
       layer.setAttribute("class", "flow-layer");
       layer.setAttribute("aria-hidden", "true");
     }
-    if (layer.parentNode !== svg || svg.lastElementChild !== layer) {
+    // renderWires 每次都会把基础连线追加到 SVG 末尾；两层必须整体保持在
+    // 连线之后，否则流体可能被基础线压住。只在顺序不对时移动，避免每帧重排。
+    if (
+      streamLayer.parentNode !== svg ||
+      layer.parentNode !== svg ||
+      streamLayer.nextElementSibling !== layer ||
+      svg.lastElementChild !== layer
+    ) {
+      svg.appendChild(streamLayer);
       svg.appendChild(layer);
     }
     return layer;
+  }
+
+  function makeStream(edgeId) {
+    if (!streamLayer) return null;
+    const halo = document.createElementNS(SVG_NS, "path");
+    halo.setAttribute("class", "flow-stream flow-stream-halo");
+    const core = document.createElementNS(SVG_NS, "path");
+    core.setAttribute("class", "flow-stream flow-stream-core");
+    streamLayer.appendChild(halo);
+    streamLayer.appendChild(core);
+    const rec = { halo, core, count: 0 };
+    streams.set(edgeId, rec);
+    return rec;
+  }
+
+  function updateStreamGeometry(rec, edge) {
+    if (!rec || !edge || !edge.path) return;
+    const d = edge.path.getAttribute("d") || "";
+    rec.halo.setAttribute("d", d);
+    rec.core.setAttribute("d", d);
+  }
+
+  function applyStreamStyle(rec) {
+    const on = rec.count > 0;
+    rec.halo.style.display = on ? "" : "none";
+    rec.core.style.display = on ? "" : "none";
+    rec.halo.style.opacity = Math.min(0.55, 0.22 + rec.count * 0.08);
+    rec.core.style.opacity = Math.min(1, 0.76 + rec.count * 0.08);
+    rec.core.style.strokeWidth = String(Math.min(4.2, 2.4 + rec.count * 0.45));
+  }
+
+  function startStreamExit(edge, kind) {
+    if (!edge || !edge.path || !streamLayer) return;
+    const node = document.createElementNS(SVG_NS, "path");
+    const fail = kind === "fail" || kind === "cancel";
+    node.setAttribute(
+      "class",
+      "flow-stream-exit" + (kind === "fail" ? " is-fail" : kind === "cancel" ? " is-cancel" : "")
+    );
+    node.setAttribute("d", edge.path.getAttribute("d") || "");
+    node.setAttribute("pathLength", "1");
+    node.setAttribute("stroke-dasharray", "1 1");
+    node.setAttribute("stroke-dashoffset", "0");
+    node.setAttribute("opacity", "0.95");
+    streamLayer.appendChild(node);
+    exits.push({ node, kind, elapsed: 0, fail, edgeId: edge.id });
+  }
+
+  function noteExit(edgeId, kind) {
+    if (!edgeId) return;
+    pendingExit.set(edgeId, { kind: kind || "done", at: performance.now() });
+  }
+
+  function consumeExit(edgeId) {
+    const p = pendingExit.get(edgeId);
+    if (!p) return "done";
+    pendingExit.delete(edgeId);
+    return performance.now() - p.at < 2500 ? p.kind : "done";
+  }
+
+  function failurePulse(edgeId, kind) {
+    if (destroyed || motionQuery.matches || document.hidden || !enabled) return;
+    const edge = edges.find((e) => e.id === edgeId);
+    if (!edge || !edge.path) return;
+    const ball = edgeBalls(edgeId)[0];
+    let cx = 0;
+    let cy = 0;
+    if (ball && ball.path) {
+      cx = Number(ball.node.getAttribute("cx") || 0);
+      cy = Number(ball.node.getAttribute("cy") || 0);
+    } else if (edge && edge.path) {
+      let len = 0;
+      try {
+        len = edge.path.getTotalLength();
+      } catch (e) {
+        return;
+      }
+      if (!len) return;
+      const pt = edge.path.getPointAtLength(len / 2);
+      cx = pt.x;
+      cy = pt.y;
+    }
+    const node = document.createElementNS(SVG_NS, "circle");
+    node.setAttribute(
+      "class",
+      "flow-impact " + (kind === "cancel" ? "is-cancel" : "is-fail")
+    );
+    node.setAttribute("cx", String(cx));
+    node.setAttribute("cy", String(cy));
+    node.setAttribute("r", "7");
+    node.setAttribute("opacity", "0.95");
+    ensureLayer().appendChild(node);
+    pulses.push({ node, elapsed: 0, kind });
+    ensureRunning();
   }
 
   function createBall() {
@@ -2447,6 +2630,9 @@ const flowSystem = (() => {
       distance: 0,
       dir: 1,
       fadeElapsed: 0,
+      exitElapsed: 0,
+      exitKind: "done",
+      baseR: RADIUS,
       onComplete: null,
     };
     balls.push(ball);
@@ -2461,6 +2647,9 @@ const flowSystem = (() => {
     ball.distance = 0;
     ball.dir = 1;
     ball.fadeElapsed = 0;
+    ball.exitElapsed = 0;
+    ball.exitKind = "done";
+    ball.baseR = RADIUS;
     ball.onComplete = null;
     ball.node.setAttribute("opacity", "0");
     ball.node.style.display = "none";
@@ -2493,7 +2682,9 @@ const flowSystem = (() => {
   }
 
   function edgeBalls(edgeId) {
-    return balls.filter((b) => b.state !== "pooled" && b.edgeId === edgeId);
+    return balls.filter(
+      (b) => (b.state === "active" || b.state === "exiting") && b.edgeId === edgeId
+    );
   }
 
   function canPlace(edgeId, position) {
@@ -2542,6 +2733,7 @@ const flowSystem = (() => {
       /* 取不到就用默认值 */
     }
     ball.node.setAttribute("r", String(r));
+    ball.baseR = r;
     ball.state = "active";
     ball.edgeId = edgeId;
     ball.path = edge.path;
@@ -2558,21 +2750,29 @@ const flowSystem = (() => {
     return ball;
   }
 
-  function releaseBall(ball) {
+  function releaseBall(ball, kind) {
     if (!ball || ball.state !== "active") return;
-    ball.state = "fading";
-    ball.fadeElapsed = 0;
+    ball.state = "exiting";
+    ball.exitElapsed = 0;
+    ball.exitKind = kind || "done";
+    const fail = ball.exitKind === "fail" || ball.exitKind === "cancel";
+    ball.node.setAttribute(
+      "class",
+      "flow-ball is-exiting" + (ball.exitKind === "fail" ? " is-fail" : ball.exitKind === "cancel" ? " is-cancel" : "")
+    );
+    ball.node.setAttribute("r", String(ball.baseR));
     ball.onComplete = null;
   }
 
   function finishBall(ball) {
     const cb = ball.onComplete;
-    resetBall(ball);
-    if (typeof cb === "function") cb();
+    releaseBall(ball, "done");
+    if (typeof cb === "function") setTimeout(cb, 0);
   }
 
   function tick(now) {
-    rafId = requestAnimationFrame(tick);
+    rafId = 0;
+    if (!enabled || motionQuery.matches || document.hidden) return;
     if (lastTime === null) lastTime = now;
     const dt = Math.min(MAX_DELTA, now - lastTime);
     lastTime = now;
@@ -2586,12 +2786,61 @@ const flowSystem = (() => {
         updatePosition(ball);
       } else if (ball.state === "fading") {
         ball.fadeElapsed += dt;
-        const p = Math.min(1, ball.fadeElapsed / FADE_MS);
+        const p = Math.min(1, ball.fadeElapsed / EXIT_MS);
+        ball.node.setAttribute("opacity", String(0.95 * (1 - p)));
+        if (p >= 1) resetBall(ball);
+      } else if (ball.state === "exiting") {
+        ball.exitElapsed += dt;
+        const p = Math.min(1, ball.exitElapsed / EXIT_MS);
+        const fail = ball.exitKind === "fail" || ball.exitKind === "cancel";
+        let r;
+        if (fail && ball.exitElapsed < FLASH_MS) {
+          const fp = Math.min(1, ball.exitElapsed / FLASH_MS);
+          r = ball.baseR * (1 + 0.45 * Math.sin(fp * Math.PI * 0.5));
+        } else {
+          r = ball.baseR * Math.max(0, 1 - p);
+        }
+        ball.node.setAttribute("r", String(r));
         ball.node.setAttribute("opacity", String(0.95 * (1 - p)));
         if (p >= 1) resetBall(ball);
       }
     }
-    updateHeat();
+    for (let i = exits.length - 1; i >= 0; i--) {
+      const ex = exits[i];
+      ex.elapsed += dt;
+      const p = Math.min(1, ex.elapsed / EXIT_MS);
+      const shrink = ex.fail ? Math.max(0, (p - FLASH_MS / EXIT_MS) / (1 - FLASH_MS / EXIT_MS)) : p;
+      ex.node.setAttribute("stroke-dasharray", `${Math.max(0, 1 - shrink)} 1`);
+      ex.node.setAttribute("stroke-dashoffset", String(-shrink));
+      ex.node.setAttribute("opacity", String(0.95 * (1 - p)));
+      if (p >= 1) {
+        ex.node.remove();
+        exits.splice(i, 1);
+      }
+    }
+    for (let i = pulses.length - 1; i >= 0; i--) {
+      const pu = pulses[i];
+      pu.elapsed += dt;
+      const p = Math.min(1, pu.elapsed / EXIT_MS);
+      const pulse = p < 0.25 ? 1 + (p / 0.25) * 0.9 : 1.9 * (1 - (p - 0.25) / 0.75);
+      pu.node.setAttribute("r", String(Math.max(0.5, 7 * pulse)));
+      pu.node.setAttribute("opacity", String(0.9 * (1 - p)));
+      if (p >= 1) {
+        pu.node.remove();
+        pulses.splice(i, 1);
+      }
+    }
+    if (hasTransientMotion()) {
+      idleFrames = 0;
+      updateHeat();
+    } else {
+      if (idleFrames === 0) updateHeat(true);
+      if (++idleFrames >= 30) {
+        lastTime = null;
+        return;
+      }
+    }
+    rafId = requestAnimationFrame(tick);
   }
 
   // 传输态联动：有球在跑的线变亮；下游线的亮度是上面各线的"或"
@@ -2599,6 +2848,10 @@ const flowSystem = (() => {
     if (!edges.length) return;
     const hot = new Set();
     const residual = new Set();
+    const streaming = new Set();
+    for (const [edgeId, rec] of streams) {
+      if (rec.count > 0) streaming.add(edgeId);
+    }
     for (const b of balls) {
       if (b.state !== "active" || !b.edgeId) continue;
       const e = edges.find((x) => x.id === b.edgeId);
@@ -2614,7 +2867,7 @@ const flowSystem = (() => {
     for (const e of edges) {
       if (e.kind === "up") {
         // 3 = 排空流量（已排除但还有请求在途），不计入正常亮线
-        const lv = hot.has(e.id) ? 1 : residual.has(e.id) ? 3 : 0;
+        const lv = hot.has(e.id) || streaming.has(e.id) ? 1 : residual.has(e.id) ? 3 : 0;
         levels.set(e.id, lv);
         if (lv === 1) upHot++;
         else if (lv === 3) upResidual++;
@@ -2622,8 +2875,11 @@ const flowSystem = (() => {
     }
     for (const e of edges) {
       if (e.kind === "down") {
+        // 下游自己的流式状态优先；否则沿用上面各线的“或”。
+        if (streaming.has(e.id)) levels.set(e.id, 1);
+        else if (hot.has(e.id)) levels.set(e.id, 1);
         // 上面只要有一条在传，下游就在传；两条以上同时传，下游更亮
-        if (upHot > 0) levels.set(e.id, upHot > 1 ? 2 : 1);
+        else if (upHot > 0) levels.set(e.id, upHot > 1 ? 2 : 1);
         else if (upResidual > 0) levels.set(e.id, 3);
         else levels.set(e.id, 0);
       }
@@ -2666,11 +2922,16 @@ const flowSystem = (() => {
   }
 
   function ensureRunning() {
-    const want = enabled && !motionQuery.matches && !document.hidden;
-    if (want && !rafId) {
+    const active =
+      enabled && !motionQuery.matches && !document.hidden && hasMotion();
+    const shouldTick =
+      enabled && !motionQuery.matches && !document.hidden && hasTransientMotion();
+    if (svg) svg.classList.toggle("anim-active", active);
+    if (shouldTick && !rafId) {
       lastTime = null;
+      idleFrames = 0;
       rafId = requestAnimationFrame(tick);
-    } else if (!want && rafId) {
+    } else if (!shouldTick && rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
       lastTime = null;
@@ -2682,6 +2943,20 @@ const flowSystem = (() => {
     // 每帧真正取坐标时都从元素上重新算长度。
     ensureLayer(targetSvg);
     edges = nextEdges;
+    for (const [edgeId, rec] of streams) {
+      const edge = nextEdges.find((e) => e.id === edgeId);
+      if (!edge) {
+        rec.halo.remove();
+        rec.core.remove();
+        streams.delete(edgeId);
+        continue;
+      }
+      updateStreamGeometry(rec, edge);
+    }
+    for (const ex of exits) {
+      const edge = nextEdges.find((e) => e.id === ex.edgeId);
+      if (edge) ex.node.setAttribute("d", edge.path.getAttribute("d") || "");
+    }
     for (const ball of balls) {
       if (ball.state === "pooled") continue;
       const edge = nextEdges.find((e) => e.id === ball.edgeId);
@@ -2703,9 +2978,19 @@ const flowSystem = (() => {
     enabled = !!on;
     if (!enabled) {
       for (const ball of balls) resetBall(ball);
+      for (const rec of streams.values()) {
+        rec.count = 0;
+        applyStreamStyle(rec);
+      }
+      for (const ex of exits) ex.node.remove();
+      exits.length = 0;
+      for (const pu of pulses) pu.node.remove();
+      pulses.length = 0;
       if (layer) layer.style.display = "none";
+      if (streamLayer) streamLayer.style.display = "none";
     } else {
       if (layer) layer.style.display = "";
+      if (streamLayer) streamLayer.style.display = "";
     }
     updateHeat(true);
     ensureRunning();
@@ -2728,16 +3013,52 @@ const flowSystem = (() => {
   }
 
   // 目标数量下降时，淡出多余的球（优先回收走得最远的）
-  function releaseEdge(edgeId, keep) {
+  function releaseEdge(edgeId, keep, kind) {
+    if (kind === undefined) kind = consumeExit(edgeId);
     const list = balls
       .filter((b) => b.state === "active" && b.edgeId === edgeId)
       .sort((a, b) => b.distance - a.distance);
-    let n = list.length - keep;
+    let n = Math.max(0, list.length - keep);
     for (const b of list) {
       if (n <= 0) break;
-      releaseBall(b);
+      releaseBall(b, kind);
       n--;
     }
+  }
+
+  function syncStreams(edgeId, want, kind) {
+    const edge = edges.find((e) => e.id === edgeId);
+    if (!edge) return;
+    let rec = streams.get(edgeId);
+    if (!rec) rec = makeStream(edgeId);
+    if (!rec) return;
+    updateStreamGeometry(rec, edge);
+    const next = Math.max(0, Math.min(MAX_PER_EDGE, Math.round(want || 0)));
+    if (next < rec.count) {
+      const n = rec.count - next;
+      for (let i = 0; i < n; i++) startStreamExit(edge, kind);
+    }
+    rec.count = next;
+    applyStreamStyle(rec);
+    updateHeat(true);
+    if (next > 0) ensureRunning();
+  }
+
+  function syncEdge(edgeId, wantBalls, wantStreams) {
+    if (destroyed || !enabled || motionQuery.matches || document.hidden) return;
+    const edge = edges.find((e) => e.id === edgeId);
+    if (!edge) return;
+    // 退出类型只消费一次，小球和流体共用同一次事件。
+    const kind = consumeExit(edgeId);
+    const have = countActive(edgeId);
+    const want = Math.max(0, Math.min(MAX_PER_EDGE, Math.round(wantBalls || 0)));
+    if (have < want) {
+      for (let i = have; i < want; i++) spawnBall(edgeId, 1);
+    } else if (have > want) {
+      releaseEdge(edgeId, want, kind);
+    }
+    syncStreams(edgeId, wantStreams, kind);
+    ensureRunning();
   }
 
   document.addEventListener("visibilitychange", () => {
@@ -2754,11 +3075,14 @@ const flowSystem = (() => {
     releaseEdge,
     setSpeed,
     refreshHeat,
+    noteExit,
+    consumeExit,
+    failurePulse,
+    syncEdge,
   };
 })();
 
-// 第一阶段：没有后端 inflight 指标，用装饰性数据源顶替。
-// 在活跃上游链路上定时发一颗球，跑到网关后再串一颗到下游（回包是流式的，不画球）。
+// 装饰动画只用于后端指标完全拿不到时的兜底。
 const decorativeFlow = (() => {
   const MIN_INTERVAL = 1400;
   const MAX_INTERVAL = 2800;
@@ -2827,8 +3151,8 @@ const decorativeFlow = (() => {
   return { start, stop };
 })();
 
-// 数据球驱动：按后端真实并发数决定每条线上跑几颗球。
-// 后端还没给指标时，退回装饰性模式（random pulse）。
+// 流量驱动：等待首包用小球的；流式回包用流体。
+// 上方的 inflight 到首包为止；streaming 覆盖整个回包周期。
 const flowDriver = (() => {
   const MAX_PER_EDGE = 4;
 
@@ -2839,27 +3163,71 @@ const flowDriver = (() => {
     }
     decorativeFlow.stop();
     if (!flowSystem.isEnabled()) return;
-    const downs = wireEdges.filter((e) => e.kind === "down").length || 1;
+    const clientMap = metrics.clients || {};
     for (const e of wireEdges) {
-      let want = 0;
+      let wantBalls = 0;
+      let wantStreams = 0;
       if (e.kind === "up") {
         const u = (metrics.upstreams || {})[e.owner] || {};
-        want = Math.min(MAX_PER_EDGE, Math.round(u.inflight || 0));
+        wantBalls = Math.min(MAX_PER_EDGE, Math.round(u.inflight || 0));
+        wantStreams = Math.min(MAX_PER_EDGE, Math.round(u.streaming || 0));
       } else if (e.kind === "down") {
-        const g = metrics.gateway || {};
-        want = Math.min(MAX_PER_EDGE, Math.round((g.inflight || 0) / downs));
+        const c = clientMap[e.owner] || {};
+        wantBalls = Math.min(MAX_PER_EDGE, Math.round(c.waiting || 0));
+        wantStreams = Math.min(MAX_PER_EDGE, Math.round(c.streaming || 0));
       }
-      const have = flowSystem.countActive(e.id);
-      if (have < want) {
-        for (let i = have; i < want; i++) flowSystem.spawnBall(e.id, 1);
-      } else if (have > want) {
-        flowSystem.releaseEdge(e.id, want);
-      }
+      flowSystem.syncEdge(e.id, wantBalls, wantStreams);
     }
   }
 
-  return { sync };
+  function events(events) {
+    (events || []).forEach((e) => {
+      const edge = e.upstream ? "up:" + e.upstream : "";
+      const downEdge = e.client ? "down:" + e.client : "";
+      if (e.kind === "fail" || e.kind === "cancel") {
+        if (edge) {
+          flowSystem.noteExit(edge, e.kind);
+          flowSystem.failurePulse(edge, e.kind);
+        }
+        if (downEdge) {
+          flowSystem.noteExit(downEdge, e.kind);
+          flowSystem.failurePulse(downEdge, e.kind);
+        }
+      } else if (e.kind === "done") {
+        if (edge) flowSystem.noteExit(edge, "done");
+        if (downEdge) flowSystem.noteExit(downEdge, "done");
+      }
+    });
+  }
+
+  return { sync, events };
 })();
+
+async function loadFlow() {
+  if (flowLoading || document.hidden) return;
+  flowLoading = true;
+  try {
+    const res = await api("/api/flow?since=" + flowSeen);
+    lastFlowMetrics = res.metrics;
+    const lastSeq = Number(res.last_seq) || 0;
+    // 网关重启后 seq 会从 0 重新计数；不能让旧游标把新事件永久挡住。
+    if (lastSeq < flowSeen) {
+      flowSeen = 0;
+      flowReady = false;
+    }
+    if (flowReady) {
+      flowDriver.events(res.events);
+    }
+    flowSeen = Math.max(flowSeen, lastSeq);
+    flowReady = true;
+    flowDriver.sync(res.metrics);
+    flowSystem.ensureRunning();
+  } catch (e) {
+    // 短轮询失败时保持游标，下次继续从原位置取。
+  } finally {
+    flowLoading = false;
+  }
+}
 
 // 顶栏「动画」开关：默认开，关掉后连线静止、数据球消失
 const animToggle = $("#animToggle");
@@ -2881,8 +3249,7 @@ animSpeed.oninput = () => {
 function applyAnim(on) {
   $("#wires").classList.toggle("anim-off", !on);
   flowSystem.setEnabled(on);
-  if (on) decorativeFlow.start();
-  else decorativeFlow.stop();
+  if (!on) decorativeFlow.stop();
 }
 animToggle.checked = localStorage.getItem("ha.anim") !== "0";
 animToggle.onchange = () => {
@@ -2895,14 +3262,11 @@ loadState();
 applyAnim(animToggle.checked);
 setInterval(loadState, 2000);
 setInterval(loadEvents, 2000);
-setInterval(async () => {
-  try {
-    const evs = await api("/api/events?limit=5");
-    evs.forEach((e) => {
-      if (e.kind === "route_active") {
-        activeUpstream = e.detail;
-        renderTopology();
-      }
-    });
-  } catch (e) {}
-}, 1000);
+setInterval(loadFlow, 500);
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  loadState();
+  loadEvents();
+  loadFlow();
+});

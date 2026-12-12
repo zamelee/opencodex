@@ -155,6 +155,31 @@ def _extract_model(body: bytes) -> str:
     return ""
 
 
+def _is_streaming_response(content_type: str) -> bool:
+    """明确的 SSE 才认定为流体；普通 JSON 不凭 chunked 猜。"""
+    return "text/event-stream" in (content_type or "").lower()
+
+
+def _is_json_response(content_type: str) -> bool:
+    low = (content_type or "").lower()
+    return "application/json" in low or "+json" in low
+
+
+def _wants_stream(body: bytes) -> bool:
+    """请求体声明 stream=true 时，交给流体覆盖整个回包周期。
+
+    有些兼容上游不返回 SSE Content-Type，但客户端明确要流式时，
+    用请求意图兜底；未知格式仍按普通 JSON 处理。
+    """
+    if not body or len(body) > 4 * 1024 * 1024:
+        return False
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    return bool(isinstance(data, dict) and data.get("stream") is True)
+
+
 def _extract_usage(chunk: bytes) -> dict | None:
     """从流式数据块里捞 usage（token 计数）。
 
@@ -428,15 +453,46 @@ class Gateway:
                 status=401,
             )
 
-        self.metrics.downstream_start()
+        client_id = self.client_key_id(request)
+        self.metrics.downstream_start(client_id)
+        closed = False
+
+        def close_downstream(ttfb_ms: float | None = None) -> None:
+            """本次请求的下游在途只结算一次。
+
+            请求可能从任意一处提前返回，也可能被取消（客户端断开）。
+            靠各个 return 前手动配对很容易漏，这里统一兜底：漏掉的计数
+            会让拓扑图上留一颗永不消失的小球。
+            """
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            self.metrics.downstream_end(ttfb_ms, client_id=client_id)
+
+        try:
+            return await self._handle_routed(request, client_id, close_downstream)
+        finally:
+            close_downstream()
+
+    async def _handle_routed(
+        self,
+        request: web.Request,
+        client_id: str,
+        close_downstream,
+    ) -> web.StreamResponse:
         path = request.path
         # 下游（Codex 等）拉模型列表：按路由转发到这次该走的那条上游，
         # 拿它真实的清单；上游不支持时用本地缓存兜底。
         if request.method == "GET" and path.rstrip("/") == "/v1/models":
-            return await self._handle_models(request)
+            try:
+                return await self._handle_models(request)
+            finally:
+                close_downstream()
         upstream_desc = resolve_endpoint(self.settings.protocol, request.method, path)
         if upstream_desc is None:
-            self.metrics.downstream_end()
+            self.metrics.flow_event("fail", client_id=client_id, reason="route")
+            close_downstream()
             return web.json_response(
                 {
                     "error": {
@@ -456,7 +512,8 @@ class Gateway:
         )
         upstreams = self.storage.list_upstreams()
         if not upstreams:
-            self.metrics.downstream_end()
+            self.metrics.flow_event("fail", client_id=client_id, reason="no_upstream")
+            close_downstream()
             return _normalize_error(502, b"no upstream configured", "no_upstream")
 
         # 一次下游请求一个短 rid，把这次请求牵出的所有日志行串起来。
@@ -520,14 +577,41 @@ class Gateway:
         while True:
             upstream = plan.next_upstream()
             if upstream is None:
-                self.metrics.downstream_end()
+                self.metrics.flow_event(
+                    "fail", client_id=client_id, reason="all_upstreams_failed"
+                )
+                close_downstream()
                 return _normalize_error(502, last_body or b"all upstreams failed", last_code)
 
             phase = Phase.NOT_SENT
             attempt_started = time.monotonic()
+            upstream_open = False
+
+            def settle_upstream(
+                *,
+                ttfb_ms: float | None = None,
+                ok: bool = True,
+                cancel: bool = False,
+            ) -> None:
+                """本次上游尝试只结算一次，避免读首包阶段取消后留下幽灵计数。"""
+                nonlocal upstream_open
+                if not upstream_open:
+                    return
+                upstream_open = False
+                if cancel:
+                    self.metrics.upstream_abort(upstream.id)
+                    return
+                elapsed = (
+                    ttfb_ms
+                    if ttfb_ms is not None
+                    else (time.monotonic() - attempt_started) * 1000
+                )
+                self.metrics.upstream_end(upstream.id, elapsed, ok=ok)
+
             try:
                 client = await self.ensure_client()
                 self.metrics.upstream_start(upstream.id)
+                upstream_open = True
                 resp = await client.request(
                     request.method,
                     upstream.base_url.rstrip("/") + upstream_desc.split(" ", 1)[1],
@@ -536,10 +620,15 @@ class Gateway:
                     allow_redirects=False,
                 )
             except asyncio.CancelledError:
+                settle_upstream(cancel=True)
+                self.metrics.flow_event(
+                    "cancel", upstream.id, client_id, reason="cancelled"
+                )
                 raise
             except Exception as exc:  # noqa: BLE001
-                self.metrics.upstream_end(
-                    upstream.id, (time.monotonic() - attempt_started) * 1000, ok=False
+                settle_upstream(ok=False)
+                self.metrics.flow_event(
+                    "fail", upstream.id, client_id, reason="connect_fail"
                 )
                 rule = classify_exception(exc)
                 self.health.record_failure(upstream.id, str(exc))
@@ -561,21 +650,25 @@ class Gateway:
                         + (f" → {labels.get(nxt.id, nxt.name)}" if nxt else " → 无候选"),
                     )
                     continue
-                self.metrics.downstream_end()
+                close_downstream()
                 return _normalize_error(502, str(exc).encode("utf-8"), "connect_failed")
 
             status = resp.status
             if 200 <= status < 300:
                 # 预提交缓冲：在预算内等首块；超首块预算视为该上游响应过慢，可换人
                 try:
+                    # readany() waits for actual payload bytes. read() may return
+                    # an empty byte string as soon as headers arrive, which used
+                    # to end the waiting phase before the first model event.
                     first = await asyncio.wait_for(
-                        resp.content.read(65536),
+                        resp.content.readany(),
                         timeout=self.settings.precommit_budget_s,
                     )
                 except asyncio.TimeoutError:
                     resp.close()
-                    self.metrics.upstream_end(
-                        upstream.id, (time.monotonic() - attempt_started) * 1000, ok=False
+                    settle_upstream(ok=False)
+                    self.metrics.flow_event(
+                        "fail", upstream.id, client_id, reason="precommit_timeout"
                     )
                     self.health.record_failure(upstream.id, "precommit budget exceeded")
                     self.log(
@@ -589,23 +682,68 @@ class Gateway:
                         plan.mark_failed(upstream.id)
                         self.selector.note_switch(plan)
                         continue
-                    self.metrics.downstream_end()
+                    close_downstream()
                     return _normalize_error(
                         504,
                         b"upstream did not send first chunk in time",
                         "precommit_timeout",
                     )
+                except asyncio.CancelledError:
+                    resp.close()
+                    settle_upstream(cancel=True)
+                    self.metrics.flow_event(
+                        "cancel", upstream.id, client_id, reason="cancelled"
+                    )
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    resp.close()
+                    settle_upstream(ok=False)
+                    self.metrics.flow_event(
+                        "fail", upstream.id, client_id, reason="precommit_read_fail"
+                    )
+                    rule = classify_exception(exc)
+                    self.health.record_failure(upstream.id, str(exc))
+                    self.selector.mark_failure(upstream.id)
+                    self.log(
+                        "warn",
+                        "upstream",
+                        f"✗ {labels.get(upstream.id, upstream.name)} ｜ rid={rid} ｜ "
+                        f"读取首包失败 ｜ rule=connect_fail ｜ {exc}",
+                    )
+                    if self.selector.should_switch(plan, rule, phase):
+                        plan.mark_failed(upstream.id)
+                        self.selector.note_switch(plan)
+                        nxt = plan.next_upstream()
+                        self.log(
+                            "info",
+                            "switch",
+                            f"切换 ｜ rid={rid} ｜ {labels.get(upstream.id, upstream.name)}"
+                            + (f" → {labels.get(nxt.id, nxt.name)}" if nxt else " → 无候选"),
+                        )
+                        continue
+                    close_downstream()
+                    return _normalize_error(
+                        502, str(exc).encode("utf-8"), "precommit_read_failed"
+                    )
                 phase = Phase.UPSTREAM_RESPONSE_STARTED
                 ttfb_ms = (time.monotonic() - attempt_started) * 1000
-                self.metrics.upstream_end(upstream.id, ttfb_ms)
+                settle_upstream(ttfb_ms=ttfb_ms, ok=True)
                 self.health.record_success(upstream.id)
                 self.session_router.bind(skey, upstream.id)
                 self.on_route(upstream.id)
                 resp_id = _extract_response_id(first)
                 usage_box: dict = {}
                 stream = await self._commit_stream(
-                    request, resp, first, upstream.id, resp_id, usage_box
+                    request,
+                    resp,
+                    first,
+                    upstream.id,
+                    resp_id,
+                    usage_box,
+                    client_id=client_id,
+                    stream_hint=_wants_stream(body),
                 )
+                close_downstream(ttfb_ms)
                 total_ms = (time.monotonic() - attempt_started) * 1000
                 usage_txt = ""
                 if usage_box:
@@ -632,10 +770,35 @@ class Gateway:
                 )
                 return stream
 
-            body_bytes = await resp.read()
-            await resp.release()
-            self.metrics.upstream_end(
-                upstream.id, (time.monotonic() - attempt_started) * 1000, ok=False
+            try:
+                body_bytes = await resp.read()
+                await resp.release()
+            except asyncio.CancelledError:
+                resp.close()
+                settle_upstream(cancel=True)
+                self.metrics.flow_event(
+                    "cancel", upstream.id, client_id, reason="cancelled"
+                )
+                raise
+            except Exception as exc:  # noqa: BLE001
+                resp.close()
+                settle_upstream(ok=False)
+                self.metrics.flow_event(
+                    "fail", upstream.id, client_id, reason="body_read_fail"
+                )
+                self.log(
+                    "warn",
+                    "upstream",
+                    f"✗ {labels.get(upstream.id, upstream.name)} ｜ rid={rid} ｜ "
+                    f"读取错误响应失败 ｜ {exc}",
+                )
+                close_downstream()
+                return _normalize_error(
+                    502, b"upstream response read failed", "body_read_failed"
+                )
+            settle_upstream(ok=False)
+            self.metrics.flow_event(
+                "fail", upstream.id, client_id, reason=f"http_{status}"
             )
             # 「这条上游没有这个模型」跟「这条上游坏了」是两回事：
             # 前者换条通道就行，不该进健康度、不该把它拖进冷却。
@@ -702,7 +865,7 @@ class Gateway:
             if will_switch:
                 self.selector.note_switch(plan)
                 continue
-            self.metrics.downstream_end()
+            close_downstream()
             return _normalize_error(502, last_body, last_code)
 
     async def _commit_stream(
@@ -713,19 +876,40 @@ class Gateway:
         upstream_id: str = "",
         resp_id: str = "",
         usage_box: dict | None = None,
+        client_id: str = "",
+        stream_hint: bool = False,
     ) -> web.StreamResponse:
         """把上游响应提交给下游并透传剩余数据。"""
-        ctype = resp.headers.get("Content-Type", "application/json")
+        ctype = resp.headers.get("Content-Type", "")
+        streaming = _is_streaming_response(ctype) or (
+            stream_hint and not _is_json_response(ctype)
+        )
+        if not ctype:
+            ctype = "text/event-stream" if streaming else "application/json"
         encoding = resp.headers.get("Content-Encoding")
         headers = {"Content-Type": ctype, "Cache-Control": "no-cache"}
         if encoding:
             headers["Content-Encoding"] = encoding
         stream = web.StreamResponse(status=resp.status, headers=headers)
-        await stream.prepare(request)
         ttfb_ms = None
         collector = UsageCollector()
+        stream_started = False
+        stream_closed = False
+        completed = False
+
+        def mark_streaming() -> None:
+            nonlocal stream_started
+            if not streaming or stream_started:
+                return
+            self.metrics.streaming_start(upstream_id, client_id)
+            stream_started = True
+
         try:
+            await stream.prepare(request)
             if first:
+                # 首包到达后才从“等待小球”切换成“回包流体”；之前的等待
+                # 阶段仍由 upstream inflight 计数驱动小球。
+                mark_streaming()
                 ttfb_ms = 0.0
                 if resp_id:
                     self.session_router.bind_response(resp_id, upstream_id)
@@ -735,18 +919,49 @@ class Gateway:
                 await stream.write(first)
             async for chunk in resp.content.iter_any():
                 if chunk:
+                    mark_streaming()
                     if usage_box is not None:
                         collector.feed(chunk)
                         usage_box.update(collector.snapshot())
                     await stream.write(chunk)
             await stream.write_eof()
+            completed = True
         except (ConnectionResetError, asyncio.CancelledError):
+            if stream_started:
+                self.metrics.streaming_end(
+                    upstream_id,
+                    client_id,
+                    kind="cancel",
+                    reason="cancelled",
+                )
+                stream_closed = True
+            else:
+                self.metrics.flow_event(
+                    "cancel", upstream_id, client_id, reason="cancelled"
+                )
             raise
         except Exception:
+            if stream_started:
+                self.metrics.streaming_end(
+                    upstream_id,
+                    client_id,
+                    kind="fail",
+                    reason="stream_break",
+                )
+                stream_closed = True
+            else:
+                self.metrics.flow_event(
+                    "fail", upstream_id, client_id, reason="stream_break"
+                )
             pass
         finally:
             resp.close()
-            self.metrics.downstream_end(ttfb_ms)
+            if stream_started and not stream_closed:
+                self.metrics.streaming_end(upstream_id, client_id, kind="done")
+            elif completed:
+                self.metrics.flow_event(
+                    "done", upstream_id, client_id, reason="response"
+                )
         return stream
 
     async def _handle_models(self, request: web.Request) -> web.StreamResponse:
@@ -814,7 +1029,6 @@ class Gateway:
                     )
                     continue
                 if 200 <= resp.status < 300:
-                    self.metrics.upstream_end(upstream.id, 0.0, ok=True)
                     self.health.record_success(upstream.id)
                     # 顺手把这份清单存下来：请求路径上就不用再拉了
                     try:
