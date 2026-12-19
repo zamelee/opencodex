@@ -9,58 +9,55 @@
 </head>
 <body>
   <header class="topbar">
-    <span class="brand" id="brand" title="乾坤机枢 · 双路高可用 · 断流自愈">乾坤机枢</span>
+    <span class="brand" id="brand" title="乾坤机枢 · 三协议并行 · 断流自愈">乾坤机枢</span>
     <span class="dot" id="dot" title="监听状态"></span>
     <span class="addr" id="addr">—</span>
-    <span class="proto" id="proto"></span>
-    <button class="btn ghost" id="copyAddr">复制地址</button>
+    <span class="proto-chips" id="protoChips"></span>
+    <button class="btn ghost" id="copyAddr" title="复制网关地址">复制地址</button>
     <span class="spacer"></span>
-    <label class="follow speed" title="动画速度：同时影响连线流动与数据球"><span>速度</span><input type="range" id="animSpeed" min="0.25" max="3" step="0.25" value="1" /></label>
-    <label class="follow" title="连线流动与请求数据球"><input type="checkbox" id="animToggle" checked /> 动画</label>
-    <button class="btn ghost" id="refresh">刷新</button>
+    <span class="hud-stats" id="hudStats"></span>
+    <label class="follow speed" title="动画速度"><span>速度</span><input type="range" id="animSpeed" min="0.25" max="3" step="0.25" value="1" /></label>
+    <label class="follow" title="请求/回传流动与标注动画"><input type="checkbox" id="animToggle" checked /> 动画</label>
+    <button class="btn ghost" id="openGlobal" title="全局设置：监听、切换规则、预算、用量">全局设置</button>
+    <button class="btn ghost" id="refresh" title="立即刷新状态">刷新</button>
   </header>
-  <div class="topbar-desc">
-    <b>双路高可用网关</b>：下游（Codex 等客户端）只连本机这一个地址。
-    <span>网关在多条上游之间自动探活、择优路由；上游失联、报错或额度耗尽时，自动改走另一条，让对话不中断。</span>
-  </div>
 
   <main id="main">
     <section class="stage" id="stage">
-      <div class="zone zone-up" id="zoneUp"><span class="zone-tag">上游</span></div>
-      <div class="zone zone-down" id="zoneDown"><span class="zone-tag">下游</span></div>
-      <button class="route-mode" id="routeMode" title="当前路由模式"></button>
+      <div id="lanes"></div>
       <svg id="wires" xmlns="http://www.w3.org/2000/svg"></svg>
       <svg id="overlay" xmlns="http://www.w3.org/2000/svg"></svg>
-      <div id="nodes"></div>
-      <button class="drawer-toggle" id="toggleDrawer" title="管理面板">▶</button>
-      <div class="inline-card hidden" id="inline"></div>
-      <div class="gw-console hidden" id="gwConsole"></div>
+      <div class="stage-empty hidden" id="emptyHint">还没有配置任何协议通道 —— 在左侧任意泳道点「＋ 凭据」添加。</div>
+      <div class="dirty-bar hidden" id="dirtyBar"></div>
       <div class="legend">
-        <span><i class="l-active"></i>当前通道</span>
-        <span><i class="l-ready"></i>正常</span>
-        <span><i class="l-degraded"></i>降级</span>
-        <span><i class="l-down"></i>不可用</span>
-        <span><i class="l-ghost"></i>未配置</span>
-      </div>
-      <div class="empty hidden" id="emptyHint">
-        还没有上游通道 —— 点右侧虚线槽位「＋ 新增上游通道」添加一条。
+        <span><i class="lg-request"></i>请求（淡）</span>
+        <span><i class="lg-return"></i>回传</span>
+        <span><i class="lg-stream"></i>流式</span>
+        <span><i class="lg-ghost"></i>同源同秘钥 / 同秘钥（分色）</span>
+        <span><i class="lg-bad"></i>异常脉冲</span>
       </div>
     </section>
 
     <aside class="drawer hidden" id="drawer">
       <div class="drawer-head">
         <span id="dockTitle">管理</span>
-      <button class="btn icon" id="closeDrawer" title="收起面板">✕</button>
+        <button class="btn icon" id="closeDrawer" title="收起面板">✕</button>
       </div>
       <div class="drawer-body" id="dockBody"></div>
     </aside>
   </main>
 
-  <div class="splitter" id="splitter" title="拖动调整画布与日志窗格的高度比例"></div>
+  <div class="splitter" id="splitter" title="拖动调整画布与日志窗格高度比例"></div>
 
   <footer class="logpane" id="logpane">
     <div class="log-head">
-      <label class="follow"><input type="checkbox" id="logFollow" checked /> 自动跟随滚动</label>
+      <div class="log-filters" id="logFilters">
+        <button class="chip on" data-proto="all">全部</button>
+        <button class="chip" data-proto="openai-responses" style="--pc:#2563eb">responses</button>
+        <button class="chip" data-proto="openai-chat" style="--pc:#0d9488">chat</button>
+        <button class="chip" data-proto="anthropic" style="--pc:#7c3aed">anthropic</button>
+      </div>
+      <label class="follow"><input type="checkbox" id="logFollow" checked /> 自动跟随</label>
       <span class="spacer"></span>
       <button class="btn ghost" id="logClear">清空</button>
     </div>

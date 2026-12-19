@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import json
+import hashlib
 import os
 import socket
 
 from aiohttp import web
 
-from .models import Rule
-from .urlnorm import normalize_base_url, provider_from_base_url
+from .models import PROTOCOLS, Rule, Upstream
+from .urlnorm import group_key, normalize_base_url, provider_from_base_url, site_root
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
@@ -36,12 +36,48 @@ def _local_ips() -> list[str]:
     return sorted(ips)
 
 
+def _clean_protocols(value) -> list[str]:
+    out: list[str] = []
+    if isinstance(value, (list, tuple)):
+        for p in value:
+            if isinstance(p, str) and p in PROTOCOLS and p not in out:
+                out.append(p)
+    return [p for p in PROTOCOLS if p in out]
+
+
+def _summarize_locks(s) -> None:
+    """把 per-protocol 锁定/排除汇总回旧字段（保持旧接口与旧测试兼容）。"""
+    fm = s.forced_upstream_by_protocol or {}
+    s.forced_upstream_id = next((fm[p] for p in PROTOCOLS if fm.get(p)), "")
+    seen: list[str] = []
+    em = s.excluded_upstreams_by_protocol or {}
+    for p in PROTOCOLS:
+        for uid in em.get(p, []) or []:
+            if uid not in seen:
+                seen.append(uid)
+    s.excluded_upstream_ids = seen
+
+
+def _short_key(key: str) -> str:
+    """凭据掩码：首 4 + *** + 尾 4；过短时只露尾 2。"""
+    k = key or ""
+    if not k:
+        return ""
+    if len(k) <= 8:
+        return "***" + k[-2:]
+    return k[:4] + "***" + k[-4:]
+
+
 def _state(app) -> dict:
     all_ups = app.upstreams()
     all_keys = app.storage.list_client_keys()
     ups = []
     for u in all_ups:
         st = app.health.state(u.id)
+        try:
+            cool = round(app.gateway.selector.cool_remaining(u.id), 1)
+        except Exception:
+            cool = 0.0
         ups.append(
             {
                 "id": u.id,
@@ -52,15 +88,31 @@ def _state(app) -> dict:
                 "model": u.model,
                 # 上次拉到的模型清单（缓存），点开就能选，不必每次都去拉
                 "models": app.storage.models_of(u.id),
-                # 只回传"有没有填"，不回传明文密钥
+                # 只回传"有没有填"与尾号，不回传明文密钥
                 "has_key": bool(u.api_key),
+                "key_tail": (u.api_key or "")[-4:] if u.api_key else "",
+                "key_mask": _short_key(u.api_key),
                 "enabled": u.enabled,
                 "health": st.health.value,
                 "last_error": st.last_error,
                 "consecutive_fail": st.consecutive_fail,
+                # 失败后的最小驻留冷却剩余秒数（0 表示不在冷却）
+                "cooldown_s": cool,
+                # 同源归组：端址根 + key 相同即同一凭据组（用于联系线与联动）
+                "group_key": group_key(u.base_url, u.api_key),
+                "site_root": site_root(u.base_url),
             }
         )
-    keys = [{"id": k.id, "label": k.label, "key": k.key} for k in all_keys]
+    keys = [
+        {
+            "id": k.id,
+            "label": k.label,
+            "key": k.key,
+            "enabled": k.enabled,
+            "allowed_protocols": list(k.allowed_protocols or PROTOCOLS),
+        }
+        for k in all_keys
+    ]
     s = app.settings
     client_ids = [k.id for k in all_keys]
     metrics = app.gateway.metrics.snapshot(
@@ -73,6 +125,7 @@ def _state(app) -> dict:
         "local_ips": _local_ips(),
         "settings": {
             "protocol": s.protocol,
+            "protocols": list(s.protocols or []),
             "listen_host": s.listen_host,
             "listen_port": s.listen_port,
             "web_host": s.web_host,
@@ -84,6 +137,10 @@ def _state(app) -> dict:
             "retry_after_commit": s.retry_after_commit,
             "forced_upstream_id": s.forced_upstream_id,
             "excluded_upstream_ids": list(s.excluded_upstream_ids),
+            "forced_upstream_by_protocol": dict(s.forced_upstream_by_protocol or {}),
+            "excluded_upstreams_by_protocol": {
+                k: list(v) for k, v in (s.excluded_upstreams_by_protocol or {}).items()
+            },
             "rules": {r.value: bool(v) for r, v in s.rules.items()},
         },
         "running": app._started.is_set(),
@@ -155,66 +212,172 @@ def build_web_app(app) -> web.Application:
             days = 7
         return web.json_response(app.storage.usage_summary(days))
 
-    async def add_upstream(request):
-        from .models import Upstream
+    # ---------- 上游凭据（按协议通道拆成多条协议口记录） ----------
 
+    async def add_upstream(request):
         data = await request.json()
         if not data.get("name") or not data.get("base_url"):
             raise web.HTTPBadRequest(reason="name and base_url required")
-        base_url, note = normalize_base_url(
-            data["base_url"], app.settings.protocol
+        protocols = _clean_protocols(
+            data.get("protocols")
+            if data.get("protocols") is not None
+            else ([data["protocol"]] if data.get("protocol") else [app.settings.protocol])
         )
+        if not protocols:
+            protocols = [app.settings.protocol]
+        base_url, note = normalize_base_url(data["base_url"], protocols[0])
         provider = (data.get("provider") or "").strip() or provider_from_base_url(base_url)
-        u = app.storage.add_upstream(
-            Upstream(
-                id="",
-                name=data["name"],
-                provider=provider,
-                base_url=base_url,
-                api_key=data.get("api_key") or "",
-                protocol=app.settings.protocol,
-                model=str(data.get("model") or "").strip(),
+        api_key = data.get("api_key") or ""
+        model = str(data.get("model") or "").strip()
+        created: list[Upstream] = []
+        for proto in protocols:
+            u = app.storage.add_upstream(
+                Upstream(
+                    id="",
+                    name=data["name"],
+                    provider=provider,
+                    base_url=base_url,
+                    api_key=api_key,
+                    protocol=proto,
+                    model=model,
+                )
             )
-        )
+            created.append(u)
         app.storage.migrate_routes({x.id for x in app.upstreams()})
         return web.json_response(
-            {"ok": True, "id": u.id, "base_url": base_url, "provider": provider, "note": note}
+            {
+                "ok": True,
+                "id": created[0].id,
+                "ids": [u.id for u in created],
+                "protocols": [u.protocol for u in created],
+                "base_url": base_url,
+                "provider": provider,
+                "note": note,
+            }
         )
 
     async def update_upstream(request):
         uid = request.match_info["id"]
         data = await request.json()
-        u = next((x for x in app.upstreams() if x.id == uid), None)
+        all_ups = app.upstreams()
+        u = next((x for x in all_ups if x.id == uid), None)
         if u is None:
             raise web.HTTPNotFound()
-        if "name" in data:
-            u.name = data["name"]
+        old_group = group_key(u.base_url, u.api_key)
+        group = (
+            [x for x in all_ups if group_key(x.base_url, x.api_key) == old_group]
+            if old_group
+            else [u]
+        )
+        # 协议归属只读：不接受改 protocol；按通道勾选由 protocols 列表增删协议口
+        note = ""
+        new_base = u.base_url
         if "base_url" in data:
-            base_url, note = normalize_base_url(data["base_url"], app.settings.protocol)
-            u.base_url = base_url
-        if "provider" in data:
-            # Provider 留空表示"用默认"，按 Base URL 的域名+端口补
-            u.provider = (data["provider"] or "").strip()
-        if not (u.provider or "").strip():
-            u.provider = provider_from_base_url(u.base_url)
-        if data.get("api_key"):
-            u.api_key = data["api_key"]
-        if "enabled" in data:
-            u.enabled = bool(data["enabled"])
-        if "model" in data:
-            u.model = str(data["model"] or "").strip()
-        app.storage.update_upstream(u)
+            new_base, note = normalize_base_url(data["base_url"], u.protocol)
+        new_name = data["name"] if "name" in data else u.name
+        new_provider = (
+            (data["provider"] or "").strip()
+            if "provider" in data
+            else u.provider
+        )
+        if not new_provider:
+            new_provider = provider_from_base_url(new_base)
+        new_key = data.get("api_key") or u.api_key
+        new_model = str(data.get("model") or "").strip() if "model" in data else u.model
+        # 同源组联动：端址根 / key / 名称 / Provider / 探测模型 同步到整组
+        for row in group:
+            row.name = new_name
+            row.provider = new_provider
+            row.base_url = new_base
+            row.api_key = new_key
+            row.model = new_model
+            if row.id == uid and "enabled" in data:
+                row.enabled = bool(data["enabled"])
+            app.storage.update_upstream(row)
+        # 通道勾选：增删协议口
+        if "protocols" in data and data["protocols"] is not None:
+            desired = _clean_protocols(data["protocols"])
+            if desired:
+                have = {row.protocol: row for row in group}
+                for proto in desired:
+                    if proto not in have:
+                        app.storage.add_upstream(
+                            Upstream(
+                                id="",
+                                name=new_name,
+                                provider=new_provider,
+                                base_url=new_base,
+                                api_key=new_key,
+                                protocol=proto,
+                                model=new_model,
+                            )
+                        )
+                for proto, row in have.items():
+                    if proto not in desired:
+                        app.storage.delete_upstream(row.id)
+                        app.health.drop(row.id)
+        app.storage.migrate_routes({x.id for x in app.upstreams()})
+        # 取更新后的代表行（若当前口被删，取剩余组内任意一条）
+        remain = app.upstreams()
+        new_group = group_key(new_base, new_key)
+        members = (
+            [x for x in remain if group_key(x.base_url, x.api_key) == new_group]
+            if new_group
+            else [x for x in remain if x.id == uid]
+        )
+        cur = next((x for x in members if x.id == uid), None) or (members[0] if members else None)
         return web.json_response(
             {
                 "ok": True,
-                "base_url": u.base_url,
-                "provider": u.provider,
-                "note": note if "base_url" in data else "",
+                "id": cur.id if cur else "",
+                "ids": [x.id for x in members],
+                "protocols": [x.protocol for x in members],
+                "base_url": cur.base_url if cur else new_base,
+                "provider": cur.provider if cur else new_provider,
+                "note": note,
             }
         )
 
     async def delete_upstream(request):
-        app.storage.delete_upstream(request.match_info["id"])
+        uid = request.match_info["id"]
+        removed: set[str] = set()
+        if request.query.get("group") == "1":
+            all_ups = app.upstreams()
+            u = next((x for x in all_ups if x.id == uid), None)
+            if u is not None:
+                gk = group_key(u.base_url, u.api_key)
+                targets = (
+                    [row for row in all_ups if group_key(row.base_url, row.api_key) == gk]
+                    if gk
+                    else [u]
+                )
+                for row in targets:
+                    app.storage.delete_upstream(row.id)
+                    app.health.drop(row.id)
+                    removed.add(row.id)
+        else:
+            app.storage.delete_upstream(uid)
+            app.health.drop(uid)
+            removed.add(uid)
+        # 清掉指向已删协议口的锁定/排除引用，避免泳道遗留幽灵锁定
+        if removed:
+            s = app.settings
+            changed = False
+            for proto, fid in list((s.forced_upstream_by_protocol or {}).items()):
+                if fid in removed:
+                    s.forced_upstream_by_protocol.pop(proto, None)
+                    changed = True
+            for proto, ids in list((s.excluded_upstreams_by_protocol or {}).items()):
+                left = [x for x in (ids or []) if x not in removed]
+                if left != list(ids or []):
+                    if left:
+                        s.excluded_upstreams_by_protocol[proto] = left
+                    else:
+                        s.excluded_upstreams_by_protocol.pop(proto, None)
+                    changed = True
+            if changed:
+                _summarize_locks(s)
+                app.save_settings(s)
         return web.json_response({"ok": True})
 
     async def probe_upstream(request):
@@ -231,6 +394,14 @@ def build_web_app(app) -> web.Application:
         uid = request.match_info["id"]
         res = await app.list_models_async(uid)
         return web.json_response(res)
+
+    async def reveal_upstream_key(request):
+        """仅本机管理页：按需取回单条上游凭据的完整 key（默认只下发掩码）。"""
+        uid = request.match_info["id"]
+        u = next((x for x in app.upstreams() if x.id == uid), None)
+        if u is None:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True, "id": uid, "key": u.api_key or ""})
 
     async def get_upstream_catalog(request):
         """这条上游的模型清单缓存状态（不发起上游请求）。"""
@@ -254,10 +425,32 @@ def build_web_app(app) -> web.Application:
             }
         )
 
+    # ---------- 下游 Key ----------
+
     async def add_key(request):
         data = await request.json()
-        raw = app.new_client_key(data.get("label") or "client")
-        return web.json_response({"ok": True, "key": raw})
+        allowed = _clean_protocols(data.get("allowed_protocols"))
+        pasted = str(data.get("key") or "").strip()
+        if pasted:
+            if len(pasted) < 8:
+                raise web.HTTPBadRequest(reason="key too short (>=8 chars)")
+            digest = hashlib.sha256(pasted.encode("utf-8")).hexdigest()
+            if app.storage.client_key_by_hash(digest) is not None:
+                raise web.HTTPConflict(reason="key already exists")
+        raw = app.new_client_key(
+            data.get("label") or "client",
+            allowed if data.get("allowed_protocols") is not None else None,
+            pasted,
+        )
+        k = next((x for x in app.storage.list_client_keys() if x.key == raw), None)
+        return web.json_response(
+            {
+                "ok": True,
+                "key": raw,
+                "id": k.id if k else "",
+                "allowed_protocols": list(k.allowed_protocols) if k else PROTOCOLS,
+            }
+        )
 
     async def delete_key(request):
         app.storage.delete_client_key(request.match_info["id"])
@@ -267,10 +460,23 @@ def build_web_app(app) -> web.Application:
         uid = request.match_info["id"]
         data = await request.json()
         label = (data.get("label") or "").strip()
-        if not label:
+        if label:
+            app.storage.update_client_key_label(uid, label)
+        elif "label" in data:
             raise web.HTTPBadRequest(reason="label required")
-        app.storage.update_client_key_label(uid, label)
-        return web.json_response({"ok": True})
+        if "allowed_protocols" in data:
+            allowed = _clean_protocols(data.get("allowed_protocols"))
+            if allowed:
+                app.storage.update_client_key_protocols(uid, allowed)
+        k = app.storage.get_client_key(uid)
+        return web.json_response(
+            {
+                "ok": True,
+                "allowed_protocols": list(k.allowed_protocols) if k else PROTOCOLS,
+            }
+        )
+
+    # ---------- 设置 / 路由模式 ----------
 
     async def put_settings(request):
         data = await request.json()
@@ -287,22 +493,52 @@ def build_web_app(app) -> web.Application:
         ):
             if key in data:
                 setattr(s, key, data[key])
+        if "protocols" in data:
+            cleaned = _clean_protocols(data["protocols"])
+            if cleaned:
+                s.protocols = cleaned
+        if s.protocol not in s.protocols:
+            s.protocol = s.protocols[0]
         app.save_settings(s)
-        return web.json_response({"ok": True})
+        return web.json_response(
+            {
+                "ok": True,
+                "protocol": s.protocol,
+                "protocols": list(s.protocols),
+            }
+        )
+
+    def _protocol_for(data: dict, uid: str = "") -> str:
+        proto = str(data.get("protocol") or "").strip()
+        if proto in PROTOCOLS:
+            return proto
+        if uid:
+            u = next((x for x in app.upstreams() if x.id == uid), None)
+            if u is not None:
+                return u.protocol
+        return app.settings.protocol
 
     async def set_forced(request):
-        """手动锁定路由：指定上游 id，或传空串恢复自动。"""
+        """手动锁定路由（按协议泳道独立）：指定上游 id，或传空串恢复自动。"""
         data = await request.json()
         uid = (data.get("id") or "").strip()
-        if uid:
-            if not any(u.id == uid for u in app.upstreams()):
-                raise web.HTTPNotFound()
+        if uid and not any(u.id == uid for u in app.upstreams()):
+            raise web.HTTPNotFound()
         s = app.settings
-        excluded_before = list(getattr(s, "excluded_upstream_ids", []) or [])
-        s.forced_upstream_id = uid
-        # 锁定与排除互斥：锁定一条通道，同时把它从排除名单里摘掉
+        protocol = _protocol_for(data, uid)
+        s.forced_upstream_by_protocol = dict(s.forced_upstream_by_protocol or {})
+        s.excluded_upstreams_by_protocol = {
+            k: list(v) for k, v in (s.excluded_upstreams_by_protocol or {}).items()
+        }
+        excluded_before = list(s.excluded_upstreams_by_protocol.get(protocol, []) or [])
         if uid:
-            s.excluded_upstream_ids = [x for x in excluded_before if x != uid]
+            s.forced_upstream_by_protocol[protocol] = uid
+            s.excluded_upstreams_by_protocol[protocol] = [
+                x for x in excluded_before if x != uid
+            ]
+        else:
+            s.forced_upstream_by_protocol.pop(protocol, None)
+        _summarize_locks(s)
         app.save_settings(s)
         name = next((u.name for u in app.upstreams() if u.id == uid), "")
         released = uid and uid in excluded_before
@@ -310,28 +546,43 @@ def build_web_app(app) -> web.Application:
             "info",
             "route",
             (
-                f"手动锁定通道 {name or uid}"
+                f"[{protocol}] 手动锁定通道 {name or uid}"
                 + ("（已解除该通道的排除状态）" if released else "")
             )
             if uid
-            else "恢复自动路由",
+            else f"[{protocol}] 恢复自动路由",
+            protocol=protocol,
         )
         return web.json_response(
             {
                 "ok": True,
+                "protocol": protocol,
                 "forced_upstream_id": uid,
+                "forced_upstream_by_protocol": dict(s.forced_upstream_by_protocol),
                 "excluded_upstream_ids": list(s.excluded_upstream_ids),
+                "excluded_upstreams_by_protocol": {
+                    k: list(v) for k, v in s.excluded_upstreams_by_protocol.items()
+                },
             }
         )
 
     async def set_excluded(request):
-        """排除模式：把指定通道移出自动路由候选池。"""
+        """排除模式（按协议泳道独立）：把指定通道移出该泳道自动路由候选池。"""
         data = await request.json()
+        s = app.settings
+        s.forced_upstream_by_protocol = dict(s.forced_upstream_by_protocol or {})
+        s.excluded_upstreams_by_protocol = {
+            k: list(v) for k, v in (s.excluded_upstreams_by_protocol or {}).items()
+        }
         ids = data.get("ids")
+        protocol = str(data.get("protocol") or "").strip()
+        if protocol not in PROTOCOLS:
+            protocol = ""
         if ids is None:
             uid = (data.get("id") or "").strip()
-            s0 = app.settings
-            cur = list(getattr(s0, "excluded_upstream_ids", []) or [])
+            if not protocol:
+                protocol = _protocol_for(data, uid)
+            cur = list(s.excluded_upstreams_by_protocol.get(protocol, []) or [])
             if uid:
                 ids = [x for x in cur if x != uid] + ([uid] if uid not in cur else [])
             else:
@@ -339,30 +590,44 @@ def build_web_app(app) -> web.Application:
         ids = [str(x) for x in ids if x]
         known = {u.id for u in app.upstreams()}
         ids = [x for x in ids if x in known]
-        s = app.settings
-        # 锁定与排除互斥：被排除的若是当前锁定的通道，就解除锁定
+        if not protocol:
+            # 未指定泳道：按第一条 id 所属协议推导（旧接口兼容）
+            first = next((u for u in app.upstreams() if u.id in ids), None)
+            protocol = first.protocol if first else app.settings.protocol
+            ids = [x for x in ids if any(u.id == x and u.protocol == protocol for u in app.upstreams())]
         unlocked = ""
-        if s.forced_upstream_id and s.forced_upstream_id in ids:
-            unlocked = s.forced_upstream_id
-            s.forced_upstream_id = ""
-        s.excluded_upstream_ids = ids
+        forced = s.forced_upstream_by_protocol.get(protocol, "")
+        if forced and forced in ids:
+            unlocked = forced
+            s.forced_upstream_by_protocol.pop(protocol, None)
+        if ids:
+            s.excluded_upstreams_by_protocol[protocol] = ids
+        else:
+            s.excluded_upstreams_by_protocol.pop(protocol, None)
+        _summarize_locks(s)
         app.save_settings(s)
         names = [u.name for u in app.upstreams() if u.id in ids]
         app._log(
             "info",
             "route",
             (
-                f"排除通道：{'、'.join(names)}"
-                + (f"（已解除锁定）" if unlocked else "")
+                f"[{protocol}] 排除通道：{'、'.join(names)}"
+                + ("（已解除锁定）" if unlocked else "")
             )
             if names
-            else "清除排除，恢复全部通道参与路由",
+            else f"[{protocol}] 清除排除，恢复全部通道参与路由",
+            protocol=protocol,
         )
         return web.json_response(
             {
                 "ok": True,
-                "excluded_upstream_ids": ids,
+                "protocol": protocol,
+                "excluded_upstream_ids": list(s.excluded_upstream_ids),
                 "forced_upstream_id": s.forced_upstream_id,
+                "excluded_upstreams_by_protocol": {
+                    k: list(v) for k, v in s.excluded_upstreams_by_protocol.items()
+                },
+                "forced_upstream_by_protocol": dict(s.forced_upstream_by_protocol),
             }
         )
 
@@ -391,6 +656,7 @@ def build_web_app(app) -> web.Application:
     routes.post("/api/upstreams/{id}/probe")(probe_upstream)
     routes.post("/api/upstreams/{id}/models")(list_upstream_models)
     routes.get("/api/upstreams/{id}/catalog")(get_upstream_catalog)
+    routes.get("/api/upstreams/{id}/key")(reveal_upstream_key)
     routes.post("/api/keys")(add_key)
     routes.put("/api/keys/{id}")(update_key)
     routes.delete("/api/keys/{id}")(delete_key)

@@ -6,6 +6,21 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 
+# 三条协议泳道的固定顺序（UI 从上到下、路由注册表顺序一致）
+PROTOCOLS: list[str] = ["openai-responses", "openai-chat", "anthropic"]
+
+PROTOCOL_LABELS: dict[str, str] = {
+    "openai-responses": "responses",
+    "openai-chat": "chat",
+    "anthropic": "anthropic",
+}
+
+PROTOCOL_PATHS: dict[str, str] = {
+    "openai-responses": "/v1/responses",
+    "openai-chat": "/v1/chat/completions",
+    "anthropic": "/v1/messages",
+}
+
 
 class Health(str, Enum):
     HEALTHY = "healthy"
@@ -74,11 +89,14 @@ class ClientKey:
     label: str
     key: str  # 明文，仅内存；落库用 hash
     enabled: bool = True
+    # 允许调用的协议通道；默认三路全通（兼容旧数据与"一把 key 通用"）
+    allowed_protocols: list[str] = field(default_factory=lambda: list(PROTOCOLS))
 
 
 @dataclass
 class Settings:
-    protocol: str = "openai-responses"
+    protocol: str = "openai-responses"  # 主协议（兼容旧接口与 /v1/models 默认）
+    protocols: list[str] = field(default_factory=lambda: ["openai-responses"])
     listen_host: str = "127.0.0.1"
     listen_port: int = 10110
     web_host: str = "127.0.0.1"
@@ -95,7 +113,10 @@ class Settings:
     recover_threshold: int = 5
     sticky_ttl_s: float = 24 * 3600
     retry_after_commit: bool = False
-    forced_upstream_id: str = ""  # 手动锁定通道；空 = 自动路由
+    # 手动锁定 / 排除：按协议泳道独立（新结构），旧单值字段保留为汇总视图
+    forced_upstream_by_protocol: dict[str, str] = field(default_factory=dict)
+    excluded_upstreams_by_protocol: dict[str, list[str]] = field(default_factory=dict)
+    forced_upstream_id: str = ""  # 旧字段：主协议/唯一锁定的汇总
     excluded_upstream_ids: list[str] = field(default_factory=list)
     rules: dict[Rule, bool] = field(default_factory=lambda: dict(DEFAULT_RULES))
     # 「这条上游没有这个模型」的否定缓存时长（秒）
@@ -108,6 +129,10 @@ class Settings:
     model_catalog_missing_ttl_s: float = 3600.0
     # 是否启用模型清单缓存与后台刷新
     model_catalog_enabled: bool = True
+    # 上游清单里只有短名（如 MiniMax-M3.1-Flash）时，把带供应商前缀的
+    # 请求模型名（如 m.aiio.chat/MiniMax-M3.1-Flash）按清单改写后再发。
+    # 只有"原样发不过去、短名能对上"才会改写，清单里有原样名则不动。
+    model_name_compat: bool = True
 
 
 @dataclass

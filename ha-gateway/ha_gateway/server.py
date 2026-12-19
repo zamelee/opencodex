@@ -17,7 +17,7 @@ from .failover import UpstreamSelector, classify_exception, classify_status
 from .labels import upstream_label
 from .metrics import Metrics
 from .model_catalog import classify_model_error, model_matches
-from .models import Phase, Rule
+from .models import PROTOCOLS, Phase, Rule
 from .session import session_key as make_session_key
 
 HOP_BY_HOP = {
@@ -83,8 +83,48 @@ def resolve_endpoint(protocol: str, method: str, path: str) -> str | None:
     return None
 
 
-def _normalize_error(status: int, body: bytes, code: str) -> web.Response:
-    """把上游错误归一化成下游可见的错误体。"""
+def detect_protocol(method: str, path: str) -> str | None:
+    """按请求路径判定所属协议泳道（三张注册表精确匹配，禁止前缀通配）。
+
+    GET /v1/models 不在这里判定：它是三条协议共用的路径，由
+    ``_models_protocol`` 按请求头与启用/授权情况单独决定。
+    """
+    for proto in PROTOCOLS:
+        if resolve_endpoint(proto, method, path) is not None:
+            return proto
+    return None
+
+
+_ANTHROPIC_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+    500: "api_error",
+    502: "api_error",
+    504: "api_error",
+}
+
+
+def _error_payload(status: int, message: str, code: str, protocol: str | None) -> dict:
+    if protocol == "anthropic":
+        etype = _ANTHROPIC_ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error")
+        return {"type": "error", "error": {"type": etype, "message": message}}
+    return {"error": {"type": "upstream_error", "message": message, "code": code}}
+
+
+def _error_response(
+    status: int, message: str, code: str, protocol: str | None = None
+) -> web.Response:
+    return web.json_response(_error_payload(status, message, code, protocol), status=status)
+
+
+def _normalize_error(
+    status: int, body: bytes, code: str, protocol: str | None = None
+) -> web.Response:
+    """把上游错误归一化成下游可见的错误体（anthropic 泳道用 Anthropic 形状）。"""
     message = body.decode("utf-8", "replace")[:2000]
     try:
         parsed = json.loads(message)
@@ -96,6 +136,14 @@ def _normalize_error(status: int, body: bytes, code: str) -> web.Response:
                 message = err[:2000]
     except (ValueError, TypeError):
         pass
+    if protocol == "anthropic":
+        etype = _ANTHROPIC_ERROR_TYPES.get(
+            status, "api_error" if status >= 500 else "invalid_request_error"
+        )
+        return web.json_response(
+            {"type": "error", "error": {"type": etype, "message": message}},
+            status=status,
+        )
     return web.json_response(
         {"error": {"type": "upstream_error", "message": message, "code": code}},
         status=status,
@@ -314,7 +362,7 @@ class Gateway:
         self.settings = settings
         self.health = health
         self.session_router = session_router
-        self.log = log or (lambda level, kind, msg: None)
+        self.log = log or (lambda level, kind, msg, protocol="": None)
         self.on_route = on_route or (lambda upstream_id: None)
         self.selector = UpstreamSelector(settings, health, session_router)
         self.client: aiohttp.ClientSession | None = None
@@ -392,19 +440,36 @@ class Gateway:
             self._client_loop = loop
         return self.client
 
-    def authorize(self, request: web.Request) -> bool:
+    # ---------- 下游鉴权（Bearer 与 x-api-key 双载体） ----------
+
+    @staticmethod
+    def _bearer_token(request: web.Request) -> str:
         auth = request.headers.get("authorization", "")
-        raw = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not raw:
+        return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+    def downstream_key(self, request: web.Request) -> tuple[str, bool]:
+        """返回 (实际生效的下游凭据原文, 是否双头冲突)。
+
+        同时接受 Authorization: Bearer 与 x-api-key；两者都存在且不一致时
+        视为冲突（401），不猜测、不回落。
+        """
+        bearer = self._bearer_token(request)
+        xkey = (request.headers.get("x-api-key") or "").strip()
+        if bearer and xkey and bearer != xkey:
+            return "", True
+        return (bearer or xkey), False
+
+    def authorize(self, request: web.Request) -> bool:
+        raw, conflict = self.downstream_key(request)
+        if conflict or not raw:
             return False
         h = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         return h in self.storage.client_key_hashes()
 
     def client_key_id(self, request: web.Request) -> str:
         """下游 key 的 id（会话键材料之一）。取不到就退回 key 前缀的哈希。"""
-        auth = request.headers.get("authorization", "")
-        raw = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not raw:
+        raw, conflict = self.downstream_key(request)
+        if conflict or not raw:
             return ""
         h = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         return self.storage.client_key_id_by_hash(h) or h[:12]
@@ -436,25 +501,111 @@ class Gateway:
         except Exception:
             pass
 
+    @staticmethod
+    def _apply_upstream_auth(
+        headers: dict[str, str], upstream, client_headers: dict[str, str] | None = None
+    ) -> None:
+        """统一的上游鉴权头改写（主转发 / 模型清单 / 探测共用）。
+
+        - 无论哪条泳道，先剥掉下游的 authorization 与 x-api-key；
+        - anthropic 泳道发 x-api-key，并补/透传 anthropic-version、anthropic-beta；
+        - OpenAI 泳道发 Authorization: Bearer。
+        """
+        for k in list(headers.keys()):
+            if k.lower() in ("authorization", "x-api-key"):
+                headers.pop(k, None)
+        protocol = getattr(upstream, "protocol", "") or "openai-responses"
+        if protocol == "anthropic":
+            headers["x-api-key"] = upstream.api_key or ""
+            src = {k.lower(): v for k, v in (client_headers or {}).items()}
+            version = src.get("anthropic-version") or headers.get("anthropic-version") or ""
+            if not version:
+                version = "2023-06-01"
+            headers["anthropic-version"] = version
+            beta = src.get("anthropic-beta") or headers.get("anthropic-beta") or ""
+            if beta:
+                headers["anthropic-beta"] = beta
+        else:
+            headers["authorization"] = f"Bearer {upstream.api_key}"
+            headers.pop("x-api-key", None)
+
     def build_headers(self, request: web.Request, upstream) -> dict[str, str]:
-        headers = {}
+        headers: dict[str, str] = {}
         for k, v in request.headers.items():
-            if k.lower() in HOP_BY_HOP or k.lower() == "authorization":
+            low = k.lower()
+            if low in HOP_BY_HOP or low in ("authorization", "x-api-key"):
                 continue
             headers[k] = v
-        headers["authorization"] = f"Bearer {upstream.api_key}"
+        self._apply_upstream_auth(headers, upstream, dict(request.headers))
         headers["host"] = _host_of(upstream.base_url)
         return headers
 
+    def upstream_auth_headers(
+        self, upstream, client_headers: dict[str, str] | None = None
+    ) -> dict[str, str]:
+        """非转发场景（拉模型 / 手动探测 / /v1/models）用的上游鉴权头。"""
+        headers: dict[str, str] = {}
+        self._apply_upstream_auth(headers, upstream, client_headers or {})
+        return headers
+
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        if not self.authorize(request):
-            return web.json_response(
-                {"error": {"type": "invalid_api_key", "message": "invalid downstream key"}},
-                status=401,
+        path = request.path
+        raw, conflict = self.downstream_key(request)
+        shape_proto = "anthropic" if path.startswith("/v1/messages") else None
+        if conflict or not raw:
+            return _error_response(401, "invalid downstream key", "invalid_api_key", shape_proto)
+        key_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        client_key = self.storage.client_key_by_hash(key_hash)
+        if client_key is None:
+            return _error_response(401, "invalid downstream key", "invalid_api_key", shape_proto)
+        client_id = client_key.id or key_hash[:12]
+
+        # 下游（Codex / SDK 等）拉模型列表：三条协议共用路径，单独判定泳道。
+        if request.method == "GET" and path.rstrip("/") == "/v1/models":
+            self.metrics.downstream_start(client_id)
+            closed_m = False
+
+            def close_models(ttfb_ms: float | None = None) -> None:
+                nonlocal closed_m
+                if closed_m:
+                    return
+                closed_m = True
+                self.metrics.downstream_end(ttfb_ms, client_id=client_id)
+
+            try:
+                return await self._handle_models(request, raw, client_key)
+            finally:
+                close_models()
+
+        protocol = detect_protocol(request.method, path)
+        if protocol is None:
+            self.metrics.downstream_start(client_id)
+            self.metrics.downstream_end(client_id=client_id)
+            return _error_response(
+                404, f"no route for {request.method} {path}", "not_found", shape_proto
+            )
+        enabled = list(getattr(self.settings, "protocols", []) or [])
+        if protocol not in enabled:
+            self.metrics.downstream_start(client_id, protocol)
+            self.metrics.downstream_end(client_id=client_id, protocol=protocol)
+            return _error_response(
+                404,
+                f"protocol {protocol} is not enabled",
+                "protocol_disabled",
+                protocol,
+            )
+        allowed = list(getattr(client_key, "allowed_protocols", PROTOCOLS) or PROTOCOLS)
+        if protocol not in allowed:
+            self.metrics.downstream_start(client_id, protocol)
+            self.metrics.downstream_end(client_id=client_id, protocol=protocol)
+            return _error_response(
+                403,
+                f"downstream key is not allowed to use protocol {protocol}",
+                "protocol_forbidden",
+                protocol,
             )
 
-        client_id = self.client_key_id(request)
-        self.metrics.downstream_start(client_id)
+        self.metrics.downstream_start(client_id, protocol)
         closed = False
 
         def close_downstream(ttfb_ms: float | None = None) -> None:
@@ -468,10 +619,12 @@ class Gateway:
             if closed:
                 return
             closed = True
-            self.metrics.downstream_end(ttfb_ms, client_id=client_id)
+            self.metrics.downstream_end(ttfb_ms, client_id=client_id, protocol=protocol)
 
         try:
-            return await self._handle_routed(request, client_id, close_downstream)
+            return await self._handle_routed(
+                request, client_id, protocol, raw, client_key, close_downstream
+            )
         finally:
             close_downstream()
 
@@ -479,42 +632,47 @@ class Gateway:
         self,
         request: web.Request,
         client_id: str,
+        protocol: str,
+        raw_key: str,
+        client_key,
         close_downstream,
     ) -> web.StreamResponse:
         path = request.path
-        # 下游（Codex 等）拉模型列表：按路由转发到这次该走的那条上游，
-        # 拿它真实的清单；上游不支持时用本地缓存兜底。
-        if request.method == "GET" and path.rstrip("/") == "/v1/models":
-            try:
-                return await self._handle_models(request)
-            finally:
-                close_downstream()
-        upstream_desc = resolve_endpoint(self.settings.protocol, request.method, path)
+        req_started = time.monotonic()
+
+        def elapsed_ms() -> float:
+            return (time.monotonic() - req_started) * 1000.0
+
+        def log(level: str, kind: str, msg: str) -> None:
+            self.log(level, kind, msg, protocol=protocol)
+
+        upstream_desc = resolve_endpoint(protocol, request.method, path)
         if upstream_desc is None:
-            self.metrics.flow_event("fail", client_id=client_id, reason="route")
+            self.metrics.flow_event(
+                "fail", client_id=client_id, reason="route", protocol=protocol
+            )
             close_downstream()
-            return web.json_response(
-                {
-                    "error": {
-                        "type": "not_found",
-                        "message": f"no route for {request.method} {path}",
-                    }
-                },
-                status=404,
+            return _error_response(
+                404, f"no route for {request.method} {path}", "not_found", protocol
             )
 
         body = await request.read()
         skey = make_session_key(
-            self.settings.protocol,
+            protocol,
             dict(request.headers),
-            self.client_key_id(request),
-            request.headers.get("authorization", ""),
+            getattr(client_key, "id", "") or client_id,
+            raw_key,
         )
-        upstreams = self.storage.list_upstreams()
+        # 候选池严格按协议泳道过滤：绝不拿其他协议的通道顶替
+        upstreams = [u for u in self.storage.list_upstreams() if u.protocol == protocol]
         if not upstreams:
-            self.metrics.flow_event("fail", client_id=client_id, reason="no_upstream")
+            self.metrics.flow_event(
+                "fail", client_id=client_id, reason="no_upstream", protocol=protocol
+            )
             close_downstream()
-            return _normalize_error(502, b"no upstream configured", "no_upstream")
+            return _normalize_error(
+                502, b"no upstream configured for this protocol", "no_upstream", protocol
+            )
 
         # 一次下游请求一个短 rid，把这次请求牵出的所有日志行串起来。
         # resp_id 只有成功响应才有；失败行靠 rid + request_id 对账。
@@ -546,7 +704,7 @@ class Gateway:
                         demoted.add(u.id)
             except Exception:
                 demoted = set()
-        self.log(
+        log(
             "info",
             "request",
             f"请求 ｜ rid={rid} ｜ {request.method} {path} ｜ "
@@ -554,7 +712,11 @@ class Gateway:
         )
 
         plan = self.selector.plan(
-            upstreams, skey, absent_models=absent, demoted_models=demoted
+            upstreams,
+            skey,
+            absent_models=absent,
+            demoted_models=demoted,
+            protocol=protocol,
         )
         cand = [labels.get(u.id, u.name) for u in plan.candidates]
         sticky = labels.get(plan.sticky_id, "") if plan.sticky_id else ""
@@ -564,7 +726,7 @@ class Gateway:
         demoted_names = [
             labels.get(uid, uid) for uid in demoted if any(u.id == uid for u in upstreams)
         ]
-        self.log(
+        log(
             "info",
             "plan",
             f"候选 ｜ 顺序 {'→'.join(cand) if cand else '无'} ｜ 粘性={sticky or '无'}"
@@ -578,10 +740,9 @@ class Gateway:
             upstream = plan.next_upstream()
             if upstream is None:
                 self.metrics.flow_event(
-                    "fail", client_id=client_id, reason="all_upstreams_failed"
-                )
+                    "fail", client_id=client_id, reason="all_upstreams_failed", protocol=protocol)
                 close_downstream()
-                return _normalize_error(502, last_body or b"all upstreams failed", last_code)
+                return _normalize_error(502, last_body or b"all upstreams failed", last_code, protocol)
 
             phase = Phase.NOT_SENT
             attempt_started = time.monotonic()
@@ -622,18 +783,16 @@ class Gateway:
             except asyncio.CancelledError:
                 settle_upstream(cancel=True)
                 self.metrics.flow_event(
-                    "cancel", upstream.id, client_id, reason="cancelled"
-                )
+                    "cancel", upstream.id, client_id, reason="cancelled", protocol=protocol)
                 raise
             except Exception as exc:  # noqa: BLE001
                 settle_upstream(ok=False)
                 self.metrics.flow_event(
-                    "fail", upstream.id, client_id, reason="connect_fail"
-                )
+                    "fail", upstream.id, client_id, reason="connect_fail", protocol=protocol)
                 rule = classify_exception(exc)
                 self.health.record_failure(upstream.id, str(exc))
                 self.selector.mark_failure(upstream.id)
-                self.log(
+                log(
                     "warn",
                     "upstream",
                     f"✗ {labels.get(upstream.id, upstream.name)} ｜ rid={rid} ｜ "
@@ -643,7 +802,11 @@ class Gateway:
                     plan.mark_failed(upstream.id)
                     self.selector.note_switch(plan)
                     nxt = plan.next_upstream()
-                    self.log(
+                    self.metrics.flow_event(
+                        "switch", upstream.id, client_id, reason="connect_fail", protocol=protocol,
+                        to=nxt.id if nxt else "", ms=elapsed_ms(),
+                    )
+                    log(
                         "info",
                         "switch",
                         f"切换 ｜ rid={rid} ｜ {labels.get(upstream.id, upstream.name)}"
@@ -651,7 +814,7 @@ class Gateway:
                     )
                     continue
                 close_downstream()
-                return _normalize_error(502, str(exc).encode("utf-8"), "connect_failed")
+                return _normalize_error(502, str(exc).encode("utf-8"), "connect_failed", protocol)
 
             status = resp.status
             if 200 <= status < 300:
@@ -668,10 +831,9 @@ class Gateway:
                     resp.close()
                     settle_upstream(ok=False)
                     self.metrics.flow_event(
-                        "fail", upstream.id, client_id, reason="precommit_timeout"
-                    )
+                        "fail", upstream.id, client_id, reason="precommit_timeout", protocol=protocol)
                     self.health.record_failure(upstream.id, "precommit budget exceeded")
-                    self.log(
+                    log(
                         "warn",
                         "upstream",
                         f"✗ {labels.get(upstream.id, upstream.name)} ｜ rid={rid} ｜ "
@@ -681,30 +843,34 @@ class Gateway:
                     if self.selector.should_switch(plan, Rule.CONNECT_FAIL, phase):
                         plan.mark_failed(upstream.id)
                         self.selector.note_switch(plan)
+                        nxt = plan.next_upstream()
+                        self.metrics.flow_event(
+                            "switch", upstream.id, client_id, reason="precommit_timeout", protocol=protocol,
+                            to=nxt.id if nxt else "", ms=elapsed_ms(),
+                        )
                         continue
                     close_downstream()
                     return _normalize_error(
                         504,
                         b"upstream did not send first chunk in time",
                         "precommit_timeout",
+                        protocol,
                     )
                 except asyncio.CancelledError:
                     resp.close()
                     settle_upstream(cancel=True)
                     self.metrics.flow_event(
-                        "cancel", upstream.id, client_id, reason="cancelled"
-                    )
+                        "cancel", upstream.id, client_id, reason="cancelled", protocol=protocol)
                     raise
                 except Exception as exc:  # noqa: BLE001
                     resp.close()
                     settle_upstream(ok=False)
                     self.metrics.flow_event(
-                        "fail", upstream.id, client_id, reason="precommit_read_fail"
-                    )
+                        "fail", upstream.id, client_id, reason="precommit_read_fail", protocol=protocol)
                     rule = classify_exception(exc)
                     self.health.record_failure(upstream.id, str(exc))
                     self.selector.mark_failure(upstream.id)
-                    self.log(
+                    log(
                         "warn",
                         "upstream",
                         f"✗ {labels.get(upstream.id, upstream.name)} ｜ rid={rid} ｜ "
@@ -714,7 +880,11 @@ class Gateway:
                         plan.mark_failed(upstream.id)
                         self.selector.note_switch(plan)
                         nxt = plan.next_upstream()
-                        self.log(
+                        self.metrics.flow_event(
+                            "switch", upstream.id, client_id, reason="precommit_read_fail", protocol=protocol,
+                            to=nxt.id if nxt else "", ms=elapsed_ms(),
+                        )
+                        log(
                             "info",
                             "switch",
                             f"切换 ｜ rid={rid} ｜ {labels.get(upstream.id, upstream.name)}"
@@ -723,7 +893,7 @@ class Gateway:
                         continue
                     close_downstream()
                     return _normalize_error(
-                        502, str(exc).encode("utf-8"), "precommit_read_failed"
+                        502, str(exc).encode("utf-8"), "precommit_read_failed", protocol
                     )
                 phase = Phase.UPSTREAM_RESPONSE_STARTED
                 ttfb_ms = (time.monotonic() - attempt_started) * 1000
@@ -742,6 +912,8 @@ class Gateway:
                     usage_box,
                     client_id=client_id,
                     stream_hint=_wants_stream(body),
+                    protocol=protocol,
+                    started_at=req_started,
                 )
                 close_downstream(ttfb_ms)
                 total_ms = (time.monotonic() - attempt_started) * 1000
@@ -761,7 +933,7 @@ class Gateway:
                     usage=usage_box,
                     ttfb_ms=ttfb_ms,
                 )
-                self.log(
+                log(
                     "info",
                     "route",
                     f"✓ {labels.get(upstream.id, upstream.name)} ｜ rid={rid} ｜ {status} ｜ "
@@ -777,16 +949,14 @@ class Gateway:
                 resp.close()
                 settle_upstream(cancel=True)
                 self.metrics.flow_event(
-                    "cancel", upstream.id, client_id, reason="cancelled"
-                )
+                    "cancel", upstream.id, client_id, reason="cancelled", protocol=protocol)
                 raise
             except Exception as exc:  # noqa: BLE001
                 resp.close()
                 settle_upstream(ok=False)
                 self.metrics.flow_event(
-                    "fail", upstream.id, client_id, reason="body_read_fail"
-                )
-                self.log(
+                    "fail", upstream.id, client_id, reason="body_read_fail", protocol=protocol)
+                log(
                     "warn",
                     "upstream",
                     f"✗ {labels.get(upstream.id, upstream.name)} ｜ rid={rid} ｜ "
@@ -794,12 +964,11 @@ class Gateway:
                 )
                 close_downstream()
                 return _normalize_error(
-                    502, b"upstream response read failed", "body_read_failed"
+                    502, b"upstream response read failed", "body_read_failed", protocol
                 )
             settle_upstream(ok=False)
             self.metrics.flow_event(
-                "fail", upstream.id, client_id, reason=f"http_{status}"
-            )
+                "fail", upstream.id, client_id, reason=f"http_{status}", protocol=protocol)
             # 「这条上游没有这个模型」跟「这条上游坏了」是两回事：
             # 前者换条通道就行，不该进健康度、不该把它拖进冷却。
             model_error = classify_model_error(body_bytes, status)
@@ -853,7 +1022,7 @@ class Gateway:
                 usage=None,
                 ttfb_ms=(time.monotonic() - attempt_started) * 1000,
             )
-            self.log(
+            log(
                 "warn",
                 "upstream",
                 f"✗ {labels.get(upstream.id, upstream.name)} ｜ rid={rid} ｜ {status} ｜ "
@@ -864,9 +1033,13 @@ class Gateway:
             )
             if will_switch:
                 self.selector.note_switch(plan)
+                self.metrics.flow_event(
+                    "switch", upstream.id, client_id, reason=last_code, protocol=protocol,
+                    to=nxt.id if nxt else "", ms=elapsed_ms(),
+                )
                 continue
             close_downstream()
-            return _normalize_error(502, last_body, last_code)
+            return _normalize_error(502, last_body, last_code, protocol)
 
     async def _commit_stream(
         self,
@@ -878,8 +1051,14 @@ class Gateway:
         usage_box: dict | None = None,
         client_id: str = "",
         stream_hint: bool = False,
+        protocol: str = "",
+        started_at: float | None = None,
     ) -> web.StreamResponse:
         """把上游响应提交给下游并透传剩余数据。"""
+
+        def elapsed_ms() -> float | None:
+            return (time.monotonic() - started_at) * 1000.0 if started_at else None
+
         ctype = resp.headers.get("Content-Type", "")
         streaming = _is_streaming_response(ctype) or (
             stream_hint and not _is_json_response(ctype)
@@ -901,7 +1080,7 @@ class Gateway:
             nonlocal stream_started
             if not streaming or stream_started:
                 return
-            self.metrics.streaming_start(upstream_id, client_id)
+            self.metrics.streaming_start(upstream_id, client_id, protocol=protocol)
             stream_started = True
 
         try:
@@ -928,56 +1107,133 @@ class Gateway:
             completed = True
         except (ConnectionResetError, asyncio.CancelledError):
             if stream_started:
-                self.metrics.streaming_end(
-                    upstream_id,
-                    client_id,
+                self.metrics.streaming_end(upstream_id, client_id, protocol=protocol,
                     kind="cancel",
                     reason="cancelled",
+                    ms=elapsed_ms(),
                 )
                 stream_closed = True
             else:
                 self.metrics.flow_event(
-                    "cancel", upstream_id, client_id, reason="cancelled"
+                    "cancel", upstream_id, client_id, reason="cancelled", protocol=protocol,
+                    ms=elapsed_ms(),
                 )
             raise
         except Exception:
             if stream_started:
-                self.metrics.streaming_end(
-                    upstream_id,
-                    client_id,
+                self.metrics.streaming_end(upstream_id, client_id, protocol=protocol,
                     kind="fail",
                     reason="stream_break",
+                    ms=elapsed_ms(),
                 )
                 stream_closed = True
             else:
                 self.metrics.flow_event(
-                    "fail", upstream_id, client_id, reason="stream_break"
+                    "fail", upstream_id, client_id, reason="stream_break", protocol=protocol,
+                    ms=elapsed_ms(),
                 )
             pass
         finally:
             resp.close()
             if stream_started and not stream_closed:
-                self.metrics.streaming_end(upstream_id, client_id, kind="done")
+                self.metrics.streaming_end(
+                    upstream_id, client_id, protocol=protocol, kind="done", ms=elapsed_ms()
+                )
             elif completed:
                 self.metrics.flow_event(
-                    "done", upstream_id, client_id, reason="response"
+                    "done", upstream_id, client_id, reason="response", protocol=protocol,
+                    ms=elapsed_ms(),
                 )
         return stream
 
-    async def _handle_models(self, request: web.Request) -> web.StreamResponse:
+    def _models_protocol(self, request: web.Request, client_key):
+        """GET /v1/models 的协议归属判定（§2.4）。
+
+        不按 /v1 归组、不合并三路清单：选一条泳道，只给这条泳道的模型清单。
+        返回 (protocol, error_response)。
+        """
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        bearer = self._bearer_token(request)
+        xkey = (headers.get("x-api-key") or "").strip()
+        enabled = list(getattr(self.settings, "protocols", []) or [])
+        allowed = list(getattr(client_key, "allowed_protocols", PROTOCOLS) or PROTOCOLS)
+
+        if headers.get("anthropic-version") or (xkey and not bearer):
+            protocol = "anthropic"
+        else:
+            openai_enabled = [
+                p for p in ("openai-responses", "openai-chat") if p in enabled
+            ]
+            if not openai_enabled:
+                return None, _error_response(
+                    404,
+                    "no OpenAI protocol is enabled for /v1/models",
+                    "protocol_disabled",
+                    None,
+                )
+            candidates = [p for p in openai_enabled if p in allowed]
+            if not candidates:
+                return None, _error_response(
+                    403,
+                    "downstream key is not allowed to use OpenAI protocols",
+                    "protocol_forbidden",
+                    None,
+                )
+            if len(candidates) == 1:
+                protocol = candidates[0]
+            else:
+                primary = self.settings.protocol
+                if primary in candidates:
+                    protocol = primary
+                elif "openai-chat" in candidates:
+                    protocol = "openai-chat"
+                else:
+                    protocol = "openai-responses"
+
+        if protocol not in enabled:
+            return None, _error_response(
+                404,
+                f"protocol {protocol} is not enabled",
+                "protocol_disabled",
+                protocol,
+            )
+        if protocol not in allowed:
+            return None, _error_response(
+                403,
+                f"downstream key is not allowed to use protocol {protocol}",
+                "protocol_forbidden",
+                protocol,
+            )
+        return protocol, None
+
+    async def _handle_models(
+        self, request: web.Request, raw_key: str = "", client_key=None
+    ) -> web.StreamResponse:
         """下游的 GET /v1/models。
 
-        语义要跟真实请求一致：这次会走哪条上游，就给哪条上游的模型清单。
-        （各上游清单可能不同，给并集反而会让下游选到别的通道才有的模型。）
+        语义要跟真实请求一致：这次会走哪条泳道的哪条上游，就给那条上游的
+        模型清单（按 §2.4 判定协议）。各上游清单可能不同，给并集会让下游
+        选中别的通道才有的模型；缓存兜底也只限本泳道。
         """
+        if client_key is None:
+            raw_key, conflict = self.downstream_key(request)
+            if conflict or not raw_key:
+                return _error_response(401, "invalid downstream key", "invalid_api_key", None)
+            h = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+            client_key = self.storage.client_key_by_hash(h)
+            if client_key is None:
+                return _error_response(401, "invalid downstream key", "invalid_api_key", None)
+        protocol, err = self._models_protocol(request, client_key)
+        if err is not None:
+            return err
         skey = make_session_key(
-            self.settings.protocol,
+            protocol,
             dict(request.headers),
-            self.client_key_id(request),
-            request.headers.get("authorization", ""),
+            getattr(client_key, "id", "") or "",
+            raw_key,
         )
-        upstreams = self.storage.list_upstreams()
-        plan = self.selector.plan(upstreams, skey)
+        upstreams = [u for u in self.storage.list_upstreams() if u.protocol == protocol]
+        plan = self.selector.plan(upstreams, skey, protocol=protocol)
         client = await self.ensure_client()
         while True:
             upstream = plan.next_upstream()
@@ -999,9 +1255,10 @@ class Gateway:
                 self.log(
                     "info",
                     "models",
-                    f"下游 /v1/models ｜ {self._up_label(upstream.id, upstream.name)} ｜ "
+                    f"下游 /v1/models ｜ {protocol} ｜ {self._up_label(upstream.id, upstream.name)} ｜ "
                     f"命中缓存 ｜ {cat.get('models_count')} 个 ｜ "
                     f"{cat.get('age_s', 0):.0f}s 前",
+                    protocol=protocol,
                 )
                 return web.Response(
                     body=cat["body"].encode("utf-8"),
@@ -1011,12 +1268,11 @@ class Gateway:
                 )
             for path in ("/v1/models", "/models"):
                 try:
+                    headers = self.upstream_auth_headers(upstream, dict(request.headers))
+                    headers["accept"] = "application/json"
                     resp = await client.get(
                         upstream.base_url.rstrip("/") + path,
-                        headers={
-                            "authorization": f"Bearer {upstream.api_key}",
-                            "accept": "application/json",
-                        },
+                        headers=headers,
                     )
                     body = await resp.read()
                     await resp.release()
@@ -1025,7 +1281,8 @@ class Gateway:
                     self.log(
                         "warn",
                         "models",
-                        f"下游 /v1/models ｜ {self._up_label(upstream.id, upstream.name)} ｜ {path} 失败 ｜ {str(exc)[:120]}",
+                        f"下游 /v1/models ｜ {protocol} ｜ {self._up_label(upstream.id, upstream.name)} ｜ {path} 失败 ｜ {str(exc)[:120]}",
+                        protocol=protocol,
                     )
                     continue
                 if 200 <= resp.status < 300:
@@ -1045,8 +1302,9 @@ class Gateway:
                     self.log(
                         "info",
                         "models",
-                        f"下游 /v1/models ｜ {self._up_label(upstream.id, upstream.name)} ｜ "
+                        f"下游 /v1/models ｜ {protocol} ｜ {self._up_label(upstream.id, upstream.name)} ｜ "
                         f"转发成功 ｜ {path} ｜ 已缓存",
+                        protocol=protocol,
                     )
                     return web.Response(
                         body=body,
@@ -1057,7 +1315,8 @@ class Gateway:
                 self.log(
                     "warn",
                     "models",
-                    f"下游 /v1/models ｜ {self._up_label(upstream.id, upstream.name)} ｜ {path} HTTP {resp.status}",
+                    f"下游 /v1/models ｜ {protocol} ｜ {self._up_label(upstream.id, upstream.name)} ｜ {path} HTTP {resp.status}",
+                    protocol=protocol,
                 )
             # 这条上游不支持清单端点：本次请求跳过它，但不计入健康度
             plan.mark_failed(upstream.id)
@@ -1066,29 +1325,39 @@ class Gateway:
             except Exception:
                 pass
 
-        # 兜底：网关本地缓存的模型清单（用户手动拉取时记下的）
+        # 兜底：只使用选中泳道的本地缓存清单，绝不使用三路并集
         known: list[str] = []
         try:
-            known = self.storage.known_models()
+            known = self.storage.known_models([u.id for u in upstreams])
         except Exception:
             known = []
         if known:
-            self.log("info", "models", f"下游 /v1/models ｜ 本地缓存兜底 ｜ {len(known)} 个")
+            self.log(
+                "info",
+                "models",
+                f"下游 /v1/models ｜ {protocol} ｜ 本地缓存兜底 ｜ {len(known)} 个",
+                protocol=protocol,
+            )
+            if protocol == "anthropic":
+                return web.json_response(
+                    {
+                        "data": [{"id": m, "type": "model"} for m in known],
+                        "has_more": False,
+                        "first_id": known[0],
+                        "last_id": known[-1],
+                    }
+                )
             return web.json_response(
                 {
                     "object": "list",
                     "data": [{"id": m, "object": "model"} for m in known],
                 }
             )
-        return web.json_response(
-            {
-                "error": {
-                    "type": "upstream_error",
-                    "message": "no upstream can serve /v1/models",
-                    "code": "models_unavailable",
-                }
-            },
-            status=502,
+        return _error_response(
+            502,
+            "no upstream can serve /v1/models",
+            "models_unavailable",
+            protocol,
         )
 
     def _up_label(self, upstream_id: str, fallback: str = "") -> str:
@@ -1100,7 +1369,10 @@ class Gateway:
         return upstream_label(ups, upstream_id) or fallback
 
     async def manual_probe(self, upstream, model: str = "gpt-4o-mini") -> dict:
-        """手动探测：发一个最小请求。可能计费，UI 需明示。"""
+        """手动探测：发一个最小请求。可能计费，UI 需明示。
+
+        协议、路径、请求体与鉴权头都读取上游自己的 protocol，不读全局主协议。
+        """
         client = await self.ensure_client()
         model = (model or upstream.model or "").strip()
         if not model:
@@ -1110,20 +1382,20 @@ class Gateway:
                 "ms": 0,
                 "body": "先从上游拉取模型列表并选择一个模型，再探测",
             }
-        payload = _probe_payload(self.settings.protocol, model)
+        proto = getattr(upstream, "protocol", "") or self.settings.protocol
+        payload = _probe_payload(proto, model)
         path = {
             "openai-responses": "/v1/responses",
             "openai-chat": "/v1/chat/completions",
             "anthropic": "/v1/messages",
-        }.get(self.settings.protocol, "/v1/responses")
+        }.get(proto, "/v1/responses")
         started = time.monotonic()
         try:
+            headers = self.upstream_auth_headers(upstream)
+            headers["content-type"] = "application/json"
             resp = await client.post(
                 upstream.base_url.rstrip("/") + path,
-                headers={
-                    "authorization": f"Bearer {upstream.api_key}",
-                    "content-type": "application/json",
-                },
+                headers=headers,
                 json=payload,
             )
             body = await resp.text()
@@ -1160,13 +1432,9 @@ class Gateway:
         for path in ("/v1/models", "/models"):
             url = upstream.base_url.rstrip("/") + path
             try:
-                resp = await client.get(
-                    url,
-                    headers={
-                        "authorization": f"Bearer {upstream.api_key}",
-                        "accept": "application/json",
-                    },
-                )
+                headers = self.upstream_auth_headers(upstream)
+                headers["accept"] = "application/json"
+                resp = await client.get(url, headers=headers)
                 body = await resp.text()
             except Exception as exc:  # noqa: BLE001
                 last = {

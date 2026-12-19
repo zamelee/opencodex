@@ -42,6 +42,9 @@ class Metrics:
         self._up_streaming: dict[str, int] = defaultdict(int)
         self._client_inflight: dict[str, int] = defaultdict(int)
         self._client_streaming: dict[str, int] = defaultdict(int)
+        # 按协议泳道拆分的下游在途（多协议隔离的右腿指标）
+        self._client_proto_inflight: dict[tuple[str, str], int] = defaultdict(int)
+        self._client_proto_streaming: dict[tuple[str, str], int] = defaultdict(int)
         self._down_streaming = 0
         # 轻量增量事件给网页短轮询，避免为了动画反复取完整状态。
         self._flow_seq = 0
@@ -49,14 +52,16 @@ class Metrics:
 
     # ---------- 采集 ----------
 
-    def downstream_start(self, client_id: str = "") -> None:
+    def downstream_start(self, client_id: str = "", protocol: str = "") -> None:
         with self._lock:
             self._down_inflight += 1
             if client_id:
                 self._client_inflight[client_id] += 1
+                if protocol:
+                    self._client_proto_inflight[(protocol, client_id)] += 1
 
     def downstream_end(
-        self, ttfb_ms: float | None = None, client_id: str = ""
+        self, ttfb_ms: float | None = None, client_id: str = "", protocol: str = ""
     ) -> None:
         with self._lock:
             self._down_inflight = max(0, self._down_inflight - 1)
@@ -64,6 +69,11 @@ class Metrics:
                 self._client_inflight[client_id] = max(
                     0, self._client_inflight.get(client_id, 0) - 1
                 )
+                if protocol:
+                    pk = (protocol, client_id)
+                    self._client_proto_inflight[pk] = max(
+                        0, self._client_proto_inflight.get(pk, 0) - 1
+                    )
             now = time.monotonic()
             self._down_events.append(now)
             if ttfb_ms is not None:
@@ -99,13 +109,17 @@ class Metrics:
             if not ok:
                 self._up_errors[upstream_id] += 1
 
-    def streaming_start(self, upstream_id: str, client_id: str = "") -> None:
+    def streaming_start(
+        self, upstream_id: str, client_id: str = "", protocol: str = ""
+    ) -> None:
         with self._lock:
             self._down_streaming += 1
             self._up_streaming[upstream_id] += 1
             if client_id:
                 self._client_streaming[client_id] += 1
-            self._record_flow_locked("stream", upstream_id, client_id)
+                if protocol:
+                    self._client_proto_streaming[(protocol, client_id)] += 1
+            self._record_flow_locked("stream", upstream_id, client_id, protocol=protocol)
 
     def streaming_end(
         self,
@@ -115,6 +129,8 @@ class Metrics:
         ok: bool = True,
         kind: str = "",
         reason: str = "",
+        protocol: str = "",
+        ms: float | None = None,
     ) -> None:
         with self._lock:
             self._down_streaming = max(0, self._down_streaming - 1)
@@ -125,18 +141,45 @@ class Metrics:
                 self._client_streaming[client_id] = max(
                     0, self._client_streaming.get(client_id, 0) - 1
                 )
+                if protocol:
+                    pk = (protocol, client_id)
+                    self._client_proto_streaming[pk] = max(
+                        0, self._client_proto_streaming.get(pk, 0) - 1
+                    )
             self._record_flow_locked(
-                kind or ("done" if ok else "fail"), upstream_id, client_id, reason
+                kind or ("done" if ok else "fail"),
+                upstream_id,
+                client_id,
+                reason,
+                protocol=protocol,
+                ms=ms,
             )
 
     def flow_event(
-        self, kind: str, upstream_id: str = "", client_id: str = "", reason: str = ""
+        self,
+        kind: str,
+        upstream_id: str = "",
+        client_id: str = "",
+        reason: str = "",
+        protocol: str = "",
+        *,
+        to: str = "",
+        ms: float | None = None,
     ) -> None:
         with self._lock:
-            self._record_flow_locked(kind, upstream_id, client_id, reason)
+            self._record_flow_locked(
+                kind, upstream_id, client_id, reason, protocol=protocol, to=to, ms=ms
+            )
 
     def _record_flow_locked(
-        self, kind: str, upstream_id: str, client_id: str = "", reason: str = ""
+        self,
+        kind: str,
+        upstream_id: str,
+        client_id: str = "",
+        reason: str = "",
+        protocol: str = "",
+        to: str = "",
+        ms: float | None = None,
     ) -> None:
         self._flow_seq += 1
         self._flow_events.append(
@@ -145,8 +188,12 @@ class Metrics:
                 "ts": time.time(),
                 "kind": kind,
                 "upstream": upstream_id,
+                # 切换目标通道 id（仅 switch 事件带）与耗时（毫秒，可为空）
+                "to": to,
+                "ms": round(ms, 1) if ms is not None else None,
                 "client": client_id,
                 "reason": reason,
+                "protocol": protocol,
             }
         )
 
@@ -206,16 +253,26 @@ class Metrics:
                     "waiting": max(0, inflight - streaming),
                     "streaming": streaming,
                 }
+            clients_proto: dict[str, dict[str, dict]] = {}
+            for (proto, cid), inflight in self._client_proto_inflight.items():
+                streaming = self._client_proto_streaming.get((proto, cid), 0)
+                clients_proto.setdefault(proto, {})[cid] = {
+                    "inflight": inflight,
+                    "waiting": max(0, inflight - streaming),
+                    "streaming": streaming,
+                }
             down_events = list(self._down_events)
             return {
                 "window_s": self.window_s,
                 "upstreams": ups,
                 "clients": clients,
+                "clients_proto": clients_proto,
                 "gateway": {
                     "inflight": self._down_inflight,
                     "streaming": self._down_streaming,
                     "waiting": max(0, self._down_inflight - self._down_streaming),
                     "rps": round(len(down_events) / win, 2),
+                    "p50_ms": _percentile(list(self._down_ttfb), 0.50),
                     "p95_ms": _percentile(list(self._down_ttfb), 0.95),
                 },
             }
@@ -232,6 +289,8 @@ class Metrics:
             self._up_streaming.clear()
             self._client_inflight.clear()
             self._client_streaming.clear()
+            self._client_proto_inflight.clear()
+            self._client_proto_streaming.clear()
             self._down_streaming = 0
             self._flow_seq = 0
             self._flow_events.clear()

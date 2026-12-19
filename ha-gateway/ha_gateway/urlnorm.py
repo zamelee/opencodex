@@ -7,8 +7,34 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import re
 from urllib.parse import urlsplit, urlunsplit
+
+# 同源判定：路径末尾这些「接口/供应商标记」视为特征段，归组时剥掉
+FEATURE_SEGMENTS = {
+    "openai",
+    "anthropic",
+    "messages",
+    "chat",
+    "completions",
+    "responses",
+    "models",
+    "count_tokens",
+    "batches",
+    "compact",
+    "embeddings",
+    "images",
+    "audio",
+    "realtime",
+    "assistants",
+    "threads",
+    "files",
+    "beta",
+    "compatible-mode",
+}
+_VERSION_SEG_RE = re.compile(r"^v\d+[a-z0-9._-]*$", re.I)
 
 # 各协议下会被网关自己拼接的路径后缀
 PROTOCOL_SUFFIXES: dict[str, tuple[str, ...]] = {
@@ -106,3 +132,49 @@ def provider_from_base_url(base_url: str) -> str:
     if parts.port:
         return f"{parts.hostname}:{parts.port}"
     return parts.hostname
+
+
+def site_root(base_url: str) -> str:
+    """端址根：剥掉路径末尾的版本段与接口特征词，只用于同源归组与联系线。
+
+    例：https://relay.one/v1beta/openai -> https://relay.one
+        https://relay.one/tenantA/v1   -> https://relay.one/tenantA（tenantA 非特征词，保留）
+    运行时请求仍用各上游自己的 base_url，不用这里的结果改写。
+    """
+    s = (base_url or "").strip()
+    if not s:
+        return ""
+    if "://" not in s:
+        s = f"{default_scheme(s.split('/')[0])}://{s}"
+    try:
+        parts = urlsplit(s)
+    except ValueError:
+        return ""
+    if not parts.hostname:
+        return ""
+    scheme = (parts.scheme or "https").lower()
+    host = parts.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parts.port
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = host if (port is None or default_port) else f"{host}:{port}"
+    segs = [seg for seg in parts.path.split("/") if seg]
+    while segs:
+        seg = segs[-1]
+        low = seg.lower()
+        if _VERSION_SEG_RE.match(seg) or low in FEATURE_SEGMENTS:
+            segs.pop()
+            continue
+        break
+    path = "/" + "/".join(segs) if segs else ""
+    return f"{scheme}://{netloc}{path}"
+
+
+def group_key(base_url: str, api_key: str) -> str:
+    """上游凭据同源分组键：hash(端址根 + \\0 + key)。取不到端址根时返回空串。"""
+    root = site_root(base_url)
+    if not root:
+        return ""
+    material = f"{root}\0{api_key or ''}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]

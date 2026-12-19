@@ -10,7 +10,14 @@ import time
 import uuid
 
 from . import crypto
-from .models import DEFAULT_RULES, ClientKey, Rule, Settings, Upstream
+from .models import (
+    DEFAULT_RULES,
+    PROTOCOLS,
+    ClientKey,
+    Rule,
+    Settings,
+    Upstream,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS upstreams (
@@ -32,6 +39,7 @@ CREATE TABLE IF NOT EXISTS client_keys (
     key_prefix TEXT NOT NULL,
     key_enc TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
+    allowed_protocols TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS session_routes (
@@ -60,7 +68,8 @@ CREATE TABLE IF NOT EXISTS events (
     level TEXT NOT NULL,
     kind TEXT NOT NULL,
     message TEXT NOT NULL,
-    detail TEXT
+    detail TEXT,
+    protocol TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE TABLE IF NOT EXISTS usage_records (
@@ -118,13 +127,93 @@ class Storage:
             self._conn.execute(
                 "ALTER TABLE client_keys ADD COLUMN key_enc TEXT NOT NULL DEFAULT ''"
             )
+        if "allowed_protocols" not in cols:
+            self._conn.execute(
+                "ALTER TABLE client_keys ADD COLUMN allowed_protocols TEXT NOT NULL DEFAULT ''"
+            )
         up_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(upstreams)")}
         if "model" not in up_cols:
             self._conn.execute(
                 "ALTER TABLE upstreams ADD COLUMN model TEXT NOT NULL DEFAULT ''"
             )
+        ev_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(events)")}
+        if "protocol" not in ev_cols:
+            self._conn.execute(
+                "ALTER TABLE events ADD COLUMN protocol TEXT NOT NULL DEFAULT ''"
+            )
 
     # ---------- settings ----------
+
+    def _upstream_protocol_map(self) -> dict[str, str]:
+        rows = self._conn.execute("SELECT id, protocol FROM upstreams").fetchall()
+        return {r["id"]: r["protocol"] for r in rows}
+
+    @staticmethod
+    def _clean_protocols(value: object) -> list[str]:
+        out: list[str] = []
+        if isinstance(value, (list, tuple, set)):
+            for p in value:
+                if isinstance(p, str) and p in PROTOCOLS and p not in out:
+                    out.append(p)
+        return [p for p in PROTOCOLS if p in out]
+
+    @staticmethod
+    def _parse_json(value: str, default):
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return default
+
+    def _normalize_lock_settings(self, s: Settings, proto_map: dict[str, str]) -> None:
+        """把旧全局字段与新 per-protocol 映射对齐，并保证锁定与排除互斥。"""
+        forced_map: dict[str, str] = {}
+        for p, uid in (s.forced_upstream_by_protocol or {}).items():
+            if p in PROTOCOLS and isinstance(uid, str) and uid:
+                forced_map[p] = uid
+        excluded_map: dict[str, list[str]] = {}
+        for p, ids in (s.excluded_upstreams_by_protocol or {}).items():
+            if p not in PROTOCOLS or not isinstance(ids, (list, tuple)):
+                continue
+            clean = []
+            for uid in ids:
+                if isinstance(uid, str) and uid and uid not in clean:
+                    clean.append(uid)
+            if clean:
+                excluded_map[p] = clean
+
+        # 旧字段兜底：只写旧字段（或旧数据升级）时，按上游所属协议归位
+        legacy_forced = (s.forced_upstream_id or "").strip()
+        if legacy_forced and legacy_forced not in forced_map.values():
+            p = proto_map.get(legacy_forced) or s.protocol
+            if p in PROTOCOLS:
+                forced_map.setdefault(p, legacy_forced)
+        merged_excluded = {uid for ids in excluded_map.values() for uid in ids}
+        for uid in s.excluded_upstream_ids or []:
+            if not isinstance(uid, str) or not uid or uid in merged_excluded:
+                continue
+            p = proto_map.get(uid) or s.protocol
+            if p in PROTOCOLS:
+                excluded_map.setdefault(p, []).append(uid)
+                merged_excluded.add(uid)
+
+        # 锁定与排除互斥：同一泳道内以锁定为准
+        for p, uid in list(forced_map.items()):
+            if uid in excluded_map.get(p, []):
+                excluded_map[p] = [x for x in excluded_map[p] if x != uid]
+        # 清理空名单
+        excluded_map = {p: ids for p, ids in excluded_map.items() if ids}
+        # 旧字段改为汇总视图
+        s.forced_upstream_by_protocol = forced_map
+        s.excluded_upstreams_by_protocol = excluded_map
+        s.forced_upstream_id = next(
+            (forced_map[p] for p in PROTOCOLS if forced_map.get(p)), ""
+        )
+        summary: list[str] = []
+        for p in PROTOCOLS:
+            for uid in excluded_map.get(p, []):
+                if uid not in summary:
+                    summary.append(uid)
+        s.excluded_upstream_ids = summary
 
     def load_settings(self) -> Settings:
         s = Settings()
@@ -138,6 +227,16 @@ class Storage:
         ):
             if name in raw:
                 setattr(s, name, raw[name])
+        if "protocols" in raw:
+            parsed = self._clean_protocols(self._parse_json(raw["protocols"], []))
+            if parsed:
+                s.protocols = parsed
+        if not s.protocols:
+            s.protocols = [s.protocol] if s.protocol in PROTOCOLS else ["openai-responses"]
+        if s.protocol not in PROTOCOLS:
+            s.protocol = "openai-responses"
+        if s.protocol not in s.protocols:
+            s.protocols = [s.protocol] + [p for p in s.protocols if p != s.protocol]
         for name in (
             "listen_port",
             "web_port",
@@ -173,20 +272,30 @@ class Storage:
             s.retry_after_commit = raw["retry_after_commit"] == "1"
         if "model_catalog_enabled" in raw:
             s.model_catalog_enabled = raw["model_catalog_enabled"] == "1"
+        if "model_name_compat" in raw:
+            s.model_name_compat = raw["model_name_compat"] == "1"
         if "excluded_upstream_ids" in raw:
-            try:
-                s.excluded_upstream_ids = [
-                    x for x in json.loads(raw["excluded_upstream_ids"]) if isinstance(x, str)
-                ]
-            except (ValueError, TypeError):
-                s.excluded_upstream_ids = []
-        # 锁定与排除互斥：历史脏数据里若同一条既被锁定又被排除，
-        # 以锁定为准（锁定是显式操作），把该条从排除名单里摘掉。
-        forced = getattr(s, "forced_upstream_id", "") or ""
-        if forced and forced in s.excluded_upstream_ids:
-            s.excluded_upstream_ids = [
-                x for x in s.excluded_upstream_ids if x != forced
-            ]
+            parsed = self._parse_json(raw["excluded_upstream_ids"], [])
+            if isinstance(parsed, list):
+                s.excluded_upstream_ids = [x for x in parsed if isinstance(x, str)]
+        if "forced_upstream_by_protocol" in raw:
+            parsed = self._parse_json(raw["forced_upstream_by_protocol"], {})
+            if isinstance(parsed, dict):
+                s.forced_upstream_by_protocol = {
+                    str(k): str(v)
+                    for k, v in parsed.items()
+                    if k in PROTOCOLS and isinstance(v, str) and v
+                }
+        if "excluded_upstreams_by_protocol" in raw:
+            parsed = self._parse_json(raw["excluded_upstreams_by_protocol"], {})
+            if isinstance(parsed, dict):
+                s.excluded_upstreams_by_protocol = {
+                    str(k): [x for x in v if isinstance(x, str)]
+                    for k, v in parsed.items()
+                    if k in PROTOCOLS and isinstance(v, list)
+                }
+        proto_map = self._upstream_protocol_map()
+        self._normalize_lock_settings(s, proto_map)
         rules = dict(DEFAULT_RULES)
         for r in self._conn.execute("SELECT rule_key, enabled FROM rules"):
             try:
@@ -197,8 +306,18 @@ class Storage:
         return s
 
     def save_settings(self, s: Settings) -> None:
+        proto_map = self._upstream_protocol_map()
+        # 写入前把旧字段归位并保证互斥；同时把规范化结果写回 s
+        self._normalize_lock_settings(s, proto_map)
+        protocols = self._clean_protocols(s.protocols)
+        if not protocols:
+            protocols = [s.protocol] if s.protocol in PROTOCOLS else ["openai-responses"]
+        s.protocols = protocols
+        if s.protocol not in protocols:
+            s.protocol = protocols[0]
         data = {
             "protocol": s.protocol,
+            "protocols": json.dumps(s.protocols),
             "listen_host": s.listen_host,
             "listen_port": str(s.listen_port),
             "web_host": s.web_host,
@@ -219,9 +338,12 @@ class Storage:
             "model_catalog_refresh_s": str(s.model_catalog_refresh_s),
             "model_catalog_missing_ttl_s": str(s.model_catalog_missing_ttl_s),
             "model_catalog_enabled": "1" if s.model_catalog_enabled else "0",
+            "model_name_compat": "1" if s.model_name_compat else "0",
             "retry_after_commit": "1" if s.retry_after_commit else "0",
             "forced_upstream_id": s.forced_upstream_id,
             "excluded_upstream_ids": json.dumps(s.excluded_upstream_ids),
+            "forced_upstream_by_protocol": json.dumps(s.forced_upstream_by_protocol),
+            "excluded_upstreams_by_protocol": json.dumps(s.excluded_upstreams_by_protocol),
         }
         with self._lock:
             self._conn.executemany(
@@ -310,38 +432,75 @@ class Storage:
 
     # ---------- client keys ----------
 
+    def _row_to_client_key(self, r) -> ClientKey:
+        key = r["key_prefix"]
+        if r["key_enc"]:
+            try:
+                key = crypto.decrypt(r["key_enc"])
+            except Exception:
+                key = r["key_prefix"]
+        allowed = PROTOCOLS[:]
+        raw_allowed = r["allowed_protocols"] if "allowed_protocols" in r.keys() else ""
+        if raw_allowed:
+            try:
+                parsed = json.loads(raw_allowed)
+                cleaned = self._clean_protocols(parsed)
+                if cleaned:
+                    allowed = cleaned
+            except (ValueError, TypeError):
+                pass
+        return ClientKey(
+            id=r["id"],
+            label=r["label"],
+            key=key,
+            enabled=bool(r["enabled"]),
+            allowed_protocols=allowed,
+        )
+
     def list_client_keys(self) -> list[ClientKey]:
         rows = self._conn.execute(
             "SELECT * FROM client_keys ORDER BY created_at"
         ).fetchall()
-        out = []
-        for r in rows:
-            key = r["key_prefix"]
-            if r["key_enc"]:
-                try:
-                    key = crypto.decrypt(r["key_enc"])
-                except Exception:
-                    key = r["key_prefix"]
-            out.append(
-                ClientKey(
-                    id=r["id"],
-                    label=r["label"],
-                    key=key,
-                    enabled=bool(r["enabled"]),
-                )
-            )
-        return out
+        return [self._row_to_client_key(r) for r in rows]
 
-    def add_client_key(self, label: str, key: str) -> ClientKey:
+    def get_client_key(self, key_id: str) -> ClientKey | None:
+        row = self._conn.execute(
+            "SELECT * FROM client_keys WHERE id=?", (key_id,)
+        ).fetchone()
+        return self._row_to_client_key(row) if row else None
+
+    def client_key_by_hash(self, key_hash: str) -> ClientKey | None:
+        """按 key 的 sha256 查启用中的下游 key（含允许协议）。"""
+        row = self._conn.execute(
+            "SELECT * FROM client_keys WHERE key_hash=? AND enabled=1", (key_hash,)
+        ).fetchone()
+        return self._row_to_client_key(row) if row else None
+
+    def add_client_key(
+        self, label: str, key: str, allowed_protocols: list[str] | None = None
+    ) -> ClientKey:
         import hashlib
 
         h = hashlib.sha256(key.encode("utf-8")).hexdigest()
-        ck = ClientKey(id=uuid.uuid4().hex[:12], label=label, key=key)
+        allowed = self._clean_protocols(allowed_protocols) if allowed_protocols is not None else PROTOCOLS[:]
+        if not allowed:
+            allowed = PROTOCOLS[:]
+        ck = ClientKey(
+            id=uuid.uuid4().hex[:12], label=label, key=key, allowed_protocols=allowed
+        )
         with self._lock:
             self._conn.execute(
-                "INSERT INTO client_keys(id,label,key_hash,key_prefix,key_enc,enabled,created_at) "
-                "VALUES(?,?,?,?,?,1,?)",
-                (ck.id, label, h, key[:12], crypto.encrypt(key), time.time()),
+                "INSERT INTO client_keys(id,label,key_hash,key_prefix,key_enc,enabled,"
+                "allowed_protocols,created_at) VALUES(?,?,?,?,?,1,?,?)",
+                (
+                    ck.id,
+                    label,
+                    h,
+                    key[:12],
+                    crypto.encrypt(key),
+                    json.dumps(allowed),
+                    time.time(),
+                ),
             )
             self._conn.commit()
         return ck
@@ -354,6 +513,17 @@ class Storage:
     def update_client_key_label(self, key_id: str, label: str) -> None:
         with self._lock:
             self._conn.execute("UPDATE client_keys SET label=? WHERE id=?", (label, key_id))
+            self._conn.commit()
+
+    def update_client_key_protocols(self, key_id: str, protocols: list[str]) -> None:
+        allowed = self._clean_protocols(protocols)
+        if not allowed:
+            allowed = PROTOCOLS[:]
+        with self._lock:
+            self._conn.execute(
+                "UPDATE client_keys SET allowed_protocols=? WHERE id=?",
+                (json.dumps(allowed), key_id),
+            )
             self._conn.commit()
 
     def client_key_hashes(self) -> set[str]:
@@ -427,11 +597,13 @@ class Storage:
 
     # ---------- events ----------
 
-    def add_event(self, level: str, kind: str, message: str, detail: str = "") -> None:
+    def add_event(
+        self, level: str, kind: str, message: str, detail: str = "", protocol: str = ""
+    ) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO events(ts,level,kind,message,detail) VALUES(?,?,?,?,?)",
-                (time.time(), level, kind, message, detail),
+                "INSERT INTO events(ts,level,kind,message,detail,protocol) VALUES(?,?,?,?,?,?)",
+                (time.time(), level, kind, message, detail, protocol or ""),
             )
             self._conn.commit()
 
@@ -541,10 +713,23 @@ class Storage:
             )
             self._conn.commit()
 
-    def known_models(self) -> list[str]:
-        """所有已知模型的并集（上游不支持 /v1/models 时的兜底）。"""
+    def known_models(self, upstream_ids: set[str] | list[str] | None = None) -> list[str]:
+        """已知模型的并集（上游不支持 /v1/models 时的兜底）。
+
+        多协议下必须限定在所选泳道的上游集合内，绝不返回三路并集。
+        """
+        if upstream_ids is None:
+            rows = self._conn.execute(
+                "SELECT DISTINCT model FROM upstream_models ORDER BY model"
+            ).fetchall()
+            return [r["model"] for r in rows]
+        ids = [x for x in upstream_ids if x]
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
         rows = self._conn.execute(
-            "SELECT DISTINCT model FROM upstream_models ORDER BY model"
+            f"SELECT DISTINCT model FROM upstream_models WHERE upstream_id IN ({marks}) ORDER BY model",
+            ids,
         ).fetchall()
         return [r["model"] for r in rows]
 

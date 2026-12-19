@@ -93,6 +93,44 @@ def model_matches(catalog: list[str], wanted: str) -> bool:
     return False
 
 
+def resolve_model_alias(catalog: list[str], wanted: str) -> str:
+    """按上游清单给出「这条通道实际接受的模型名」。
+
+    只在「原样发过去对不上、去掉供应商前缀后对得上」时才改写：
+
+      wanted = "m.aiio.chat/MiniMax-M3.1-Flash"
+      清单   = ["MiniMax-M3.1-Flash", ...]
+      -> 返回原始大小写的 "MiniMax-M3.1-Flash"
+
+    清单里有完整名就直接返回空串（表示无需改写）；清单为空、
+    或末段也对不上，同样返回空串——宁可原样发，也不猜。
+    """
+    if not wanted or not catalog:
+        return ""
+    raw = wanted.strip()
+    bare = raw.rsplit("/", 1)[-1].strip()
+    if not bare:
+        return ""
+
+    def _exact(candidate: str) -> str:
+        low = candidate.strip().lower()
+        if low == raw.lower():
+            return candidate.strip()
+        return ""
+
+    # 1) 完整名在清单里：不用改
+    for c in catalog:
+        if _exact(c):
+            return ""
+    # 2) 末段名精确命中：改成清单里的原始写法
+    for c in catalog:
+        if c.strip().lower() == bare.lower():
+            return c.strip()
+    # 3) 末段名与清单条目仅前缀不同（"openai/gpt-4o" vs "gpt-4o-2024"）：
+    #    不做模糊猜测，交回原样。
+    return ""
+
+
 def _collect_strings(obj, out: list[str], depth: int = 0) -> None:
     """在 JSON 树里收集可能带语义的字符串（限深、限量，别把大树拖进来）。"""
     if depth > 3 or len(out) > 40:

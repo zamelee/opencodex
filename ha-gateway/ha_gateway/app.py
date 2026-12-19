@@ -27,13 +27,16 @@ class EventBus:
         self._subs: list[Callable[[dict], None]] = []
         self._lock = threading.Lock()
 
-    def publish(self, level: str, kind: str, message: str, detail: str = "") -> dict:
+    def publish(
+        self, level: str, kind: str, message: str, detail: str = "", protocol: str = ""
+    ) -> dict:
         ev = {
             "ts": time.time(),
             "level": level,
             "kind": kind,
             "message": message,
             "detail": detail,
+            "protocol": protocol or "",
         }
         with self._lock:
             self._items.append(ev)
@@ -86,16 +89,28 @@ class HaApp:
 
     # ---------- 日志 ----------
 
-    def _log(self, level: str, kind: str, message: str) -> None:
-        self.events.publish(level, kind, message)
+    def _log(self, level: str, kind: str, message: str, protocol: str = "") -> None:
+        self.events.publish(level, kind, message, protocol=protocol)
         try:
-            self.storage.add_event(level, kind, message)
+            self.storage.add_event(level, kind, message, protocol=protocol)
         except Exception:
             pass
 
     def _route_hit(self, upstream_id: str) -> None:
+        proto = ""
+        try:
+            for u in self.storage.list_upstreams():
+                if u.id == upstream_id:
+                    proto = u.protocol
+                    break
+        except Exception:
+            proto = ""
         self.events.publish(
-            "info", "route_active", f"命中 ｜ {self.upstream_label(upstream_id)}", upstream_id
+            "info",
+            "route_active",
+            f"命中 ｜ {self.upstream_label(upstream_id)}",
+            upstream_id,
+            protocol=proto,
         )
 
     def upstream_label(self, upstream_id: str) -> str:
@@ -147,11 +162,12 @@ class HaApp:
         self._probe_tasks: dict[str, asyncio.Task] = {}
         self._probe_supervisor = asyncio.create_task(self._supervise_probes())
         self._catalog_supervisor = asyncio.create_task(self._supervise_catalogs())
+        enabled = "/".join(self.settings.protocols or [])
         self._log(
             "info",
             "listen",
             f"网关监听 {self.settings.listen_host}:{self.settings.listen_port} "
-            f"协议 {self.settings.protocol}",
+            f"启用协议 {enabled or '-'}",
         )
         try:
             # 阻塞直到 stop() 触发
@@ -250,6 +266,7 @@ class HaApp:
                             "models",
                             f"后台刷新模型清单 ｜ {self.upstream_label(u.id)} ｜ "
                             f"{len(res.get('models') or [])} 个",
+                            protocol=u.protocol,
                         )
                     else:
                         self._log(
@@ -257,6 +274,7 @@ class HaApp:
                             "models",
                             f"后台刷新模型清单 ｜ {self.upstream_label(u.id)} ｜ "
                             "拉取失败（记负缓存，稍后再试）",
+                            protocol=u.protocol,
                         )
                     # 错峰：别把所有上游挤在同一秒被打
                     await asyncio.sleep(0.3)
@@ -307,23 +325,33 @@ class HaApp:
     def reload_settings(self) -> None:
         self.settings = self.storage.load_settings()
         self.health.settings = self.settings
+        if getattr(self, "gateway", None) is not None:
+            self.gateway.settings = self.settings
+            if getattr(self.gateway, "selector", None) is not None:
+                self.gateway.selector.settings = self.settings
         self.session_router.ttl_s = self.settings.sticky_ttl_s
 
     def save_settings(self, s) -> None:
         self.storage.save_settings(s)
         self.settings = s
         self.health.settings = s
+        if getattr(self, "gateway", None) is not None:
+            self.gateway.settings = s
+            if getattr(self.gateway, "selector", None) is not None:
+                self.gateway.selector.settings = s
         self.session_router.ttl_s = s.sticky_ttl_s
         self._log("info", "settings", "设置已保存")
 
     def upstreams(self):
         return self.storage.list_upstreams()
 
-    def new_client_key(self, label: str) -> str:
+    def new_client_key(
+        self, label: str, allowed_protocols=None, raw_key: str = ""
+    ) -> str:
         import secrets
 
-        raw = "sk_own_" + secrets.token_hex(8)
-        self.storage.add_client_key(label, raw)
+        raw = (raw_key or "").strip() or ("sk_own_" + secrets.token_hex(8))
+        self.storage.add_client_key(label, raw, allowed_protocols)
         self._log("info", "key", f"新增下游 key: {label}")
         return raw
 
@@ -346,6 +374,7 @@ class HaApp:
             "info" if res.get("ok") else "warn",
             "probe",
             f"手动探测 {up.name}: HTTP {res.get('status')} {res.get('ms')}ms",
+            protocol=up.protocol,
         )
         return res
 
@@ -370,6 +399,7 @@ class HaApp:
             "probe",
             f"手动探测 ｜ {up.name} ｜ HTTP {res.get('status')} ｜ {res.get('ms')}ms"
             + (f" ｜ model={model or up.model or '-'}" if (model or up.model) else ""),
+            protocol=up.protocol,
         )
         return res
 
@@ -385,6 +415,7 @@ class HaApp:
             "models",
             f"拉取模型 ｜ {up.name} ｜ HTTP {res.get('status')} ｜ {res.get('ms')}ms ｜ "
             f"{len(res.get('models') or [])} 个",
+            protocol=up.protocol,
         )
         return res
 

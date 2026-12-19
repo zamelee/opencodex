@@ -68,12 +68,20 @@ class UpstreamSelector:
         """刚失败的上下游一个最小驻留窗口内不再被选中（防横跳）。"""
         self._cool_until[upstream_id] = time.monotonic() + self.settings.min_residency_s
 
+    def cool_remaining(self, upstream_id: str) -> float:
+        """该通道还剩多少秒处于失败冷却期（无冷却返回 0）。"""
+        until = self._cool_until.get(upstream_id)
+        if not until:
+            return 0.0
+        return max(0.0, until - time.monotonic())
+
     def plan(
         self,
         upstreams: list[Upstream],
         session_key: str | None,
         absent_models: set[str] | None = None,
         demoted_models: set[str] | None = None,
+        protocol: str | None = None,
     ) -> RequestPlan:
         """排候选顺序。
 
@@ -83,8 +91,27 @@ class UpstreamSelector:
         它们排在最后——清单可能不全，所以只是降级，不是排除。
         但如果全被排空了，就退回完整名单（fail-open）——
         宁可多失败一次，也不能让请求无处可去。
+
+        ``protocol`` 不为空时，锁定/排除只读取该协议泳道自己的配置；
+        为空时（旧调用方式）沿用全局旧字段。
         """
-        excluded = set(getattr(self.settings, "excluded_upstream_ids", []) or [])
+        pool_ids = {u.id for u in upstreams}
+        if protocol:
+            forced_map = getattr(self.settings, "forced_upstream_by_protocol", {}) or {}
+            excluded_map = getattr(self.settings, "excluded_upstreams_by_protocol", {}) or {}
+            excluded = set(excluded_map.get(protocol, []) or [])
+            forced_id = forced_map.get(protocol, "") or ""
+            # 兼容直接写旧字段的旧数据/旧调用：只认属于本泳道的 id
+            if not forced_id:
+                legacy_forced = getattr(self.settings, "forced_upstream_id", "") or ""
+                if legacy_forced in pool_ids:
+                    forced_id = legacy_forced
+            legacy_ex = getattr(self.settings, "excluded_upstream_ids", []) or []
+            if legacy_ex:
+                excluded |= {x for x in legacy_ex if x in pool_ids}
+        else:
+            excluded = set(getattr(self.settings, "excluded_upstream_ids", []) or [])
+            forced_id = getattr(self.settings, "forced_upstream_id", "") or ""
         alive = [u for u in upstreams if u.enabled and u.id not in excluded]
         absent = absent_models or set()
         demoted = demoted_models or set()
@@ -105,8 +132,7 @@ class UpstreamSelector:
 
         ordered: list[Upstream] = []
         # 手动锁定的通道优先（健康可用时）
-        # 锁定与排除在设置层互斥（webui 写入时互相摘除），这里不再需要覆盖逻辑
-        forced_id = getattr(self.settings, "forced_upstream_id", "") or ""
+        # 锁定与排除在设置层互斥（写入时互相摘除），这里不再需要覆盖逻辑
         if forced_id:
             # 手动锁定的通道如果已知没有这个模型，也不硬塞（除非只剩它）
             forced_pool = [u for u in enabled_all if u.id not in absent] or enabled_all

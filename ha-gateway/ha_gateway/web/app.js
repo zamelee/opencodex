@@ -1,3 +1,8 @@
+/* 乾坤机枢 · 三协议泳道驾驶舱
+ * 结构：HUD 状态条 / 三条协议泳道（左侧上游凭据 → 中央闸室 → 右侧下游 Key）
+ *       + 右侧抽屉（详情与全局设置）+ 底部日志窗格
+ * 原则：协议色只表示协议归属；健康用线型、明暗、徽标；正常安静，异常只闪一次。
+ */
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
 const el = (tag, cls, text) => {
@@ -6,50 +11,26 @@ const el = (tag, cls, text) => {
   if (text !== undefined) n.textContent = text;
   return n;
 };
-
-let STATE = { upstreams: [], keys: [], settings: {}, running: false };
-let activeUpstream = null;    // 拓扑里当前活跃的上游 id
-let selected = null;          // {kind:"upstream"|"key"|"gw", id}
-let draft = null;             // 当前对象的草稿
-let logSeen = 0;
-const MAX_LOG_LINES = 600;    // 日志窗格只保留最近一段，避免 DOM 无限增长
-let flowSeen = 0;             // /api/flow 的增量游标
-let flowReady = false;        // 首次请求只对齐游标，不回放历史事件
-let flowLoading = false;      // 防止短轮询重叠导致同一事件消费两次
-let lastFlowMetrics = null;   // 拓扑重建后立即恢复当前流量动画
-let stateLoading = false;
-let eventsLoading = false;
-let nodePos = {};             // 节点 id -> {x,y}
-let lastStateSig = "";        // 上一次 /api/state 的指纹，用于跳过无谓重绘
-let pendingPanel = false;     // 编辑中状态变了，等用户松手后再刷新右侧面板
-let usageCache = null;        // 用量统计（拉取有间隔，不必每次状态轮询都问）
-let usageFetchedAt = 0;
-
-// 图标与按钮工厂（顶层共享：内嵌弹框和右侧面板都要用）
-const ICONS = {
-  save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/>',
-  probe: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
-  trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>',
-  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
-  ban: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
-  refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>',
+const SVG_NS = "http://www.w3.org/2000/svg";
+const svgEl = (tag, cls) => {
+  const n = document.createElementNS(SVG_NS, tag);
+  if (cls) n.setAttribute("class", cls);
+  return n;
 };
-const icon = (name) => {
-  const s = el("span", "ico");
-  s.innerHTML =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
-    'stroke-linecap="round" stroke-linejoin="round">' +
-    (ICONS[name] || "") +
-    "</svg>";
-  return s;
-};
-const mkBtn = (cls, ico, label, title, onclick) => {
-  const b = el("button", "btn " + cls);
-  b.appendChild(icon(ico));
-  b.appendChild(el("span", "bt", label));
-  b.title = title;
-  b.onclick = onclick;
-  return b;
+
+const PROTOCOLS = ["openai-responses", "openai-chat", "anthropic"];
+const PLABEL = { "openai-responses": "responses", "openai-chat": "chat", anthropic: "anthropic" };
+const PPATH = { "openai-responses": "/v1/responses", "openai-chat": "/v1/chat/completions", anthropic: "/v1/messages" };
+const PCOLOR = { "openai-responses": "#2563eb", "openai-chat": "#0d9488", anthropic: "#7c3aed" };
+// 连线按实体分色：同源同秘钥组与下游 Key 各自一色（避开错误态的琥珀/红）
+const WIRE_PALETTE = ["#2563eb", "#0d9488", "#7c3aed", "#db2777", "#0891b2", "#16a34a", "#4f46e5", "#c026d3", "#0284c7", "#65a30d"];
+const PBRIEF = { "openai-responses": "响应接口", "openai-chat": "对话补全", anthropic: "Claude Messages" };
+const GW_BASE = "http://127.0.0.1:10110";
+// 接入地址：按协议直接给出完整端点 URL（显示与复制一致）
+const PSNIPPET = {
+  "openai-responses": `${GW_BASE}/v1/responses`,
+  "openai-chat": `${GW_BASE}/v1/chat/completions`,
+  anthropic: `${GW_BASE}/v1/messages`,
 };
 
 const RULE_LABELS = {
@@ -57,153 +38,69 @@ const RULE_LABELS = {
   upstream_5xx: "上游 5xx",
   upstream_429: "上游 429（限流）",
   upstream_4xx: "上游 4xx（除 429）",
+  model_not_found: "上游没有这个模型",
   post_commit_break: "已提交后断流",
 };
-// 槽位名按数量动态生成：前两个是主/备通道，第 3 个起是「通道 N」。
-// 之前写死 4 个，通道多于 4 个就全部回落成同一个兜底名。
-function slotName(index) {
-  if (index === 0) return "主通道";
-  if (index === 1) return "备通道";
-  return `通道 ${index + 1}`;
-}
-const PROTOCOLS = ["openai-responses", "openai-chat", "anthropic"];
-
-// 每个通道槽位一个固定颜色：日志里的通道名、通道框的顶条都用它，
-// 两者对得上，日志里扫一眼就知道是哪条通道。
-// 前 8 个是手工挑的（色相拉开、都避开「红=不可用」的健康语义）；
-// 第 9 个起用黄金角自动生成，保证通道再多也不撞色。
-const CHANNEL_COLORS = [
-  "#2563eb", // 蓝
-  "#0d9488", // 青绿
-  "#7c3aed", // 紫
-  "#db2777", // 洋红
-  "#65a30d", // 黄绿
-  "#d97706", // 橙
-  "#0891b2", // 青
-  "#4338ca", // 靛
-];
-
-function channelColor(index) {
-  if (index < CHANNEL_COLORS.length) return CHANNEL_COLORS[index];
-  // 黄金角兜底：色相均匀铺在色环上，越往后越不会撞前面手挑的颜色
-  let hue = (index * 137.508 + 18) % 360;
-  // 跳过红/橙区段，避免和「红=不可用 / 橙=降级」的健康色混淆
-  if (hue >= 330 || hue < 12) hue = (hue + 32) % 360;
-  else if (hue >= 18 && hue < 42) hue = (hue + 30) % 360;
-  return `hsl(${hue.toFixed(1)} 58% 40%)`;
-}
-
-function channelIndexOf(id) {
-  const ups = STATE.upstreams || [];
-  for (let i = 0; i < ups.length; i++) if (ups[i].id === id) return i;
-  return -1;
-}
-
-// 通道名 -> 颜色。日志里出现哪个通道名，就用哪个通道的颜色标出来。
-function channelColorMap() {
-  const map = new Map();
-  const ups = STATE.upstreams || [];
-  ups.forEach((u, i) => {
-    const name = (u.name || "").trim();
-    if (name) map.set(name, channelColor(i));
-  });
-  // 槽位名（主通道 / 备通道 / 通道 N）用同一个通道的颜色：
-  // 否则日志里「通道 4 模拟通道 B」前半截是黑的、后半截才有色，看着割裂。
-  // 通道名优先（两轮都设，先设的赢）。
-  ups.forEach((u, i) => {
-    const slot = slotName(i);
-    if (slot && !map.has(slot)) map.set(slot, channelColor(i));
-  });
-  return map;
-}
-
-// 把日志消息里的通道名拆成带色的片段。
-// detailId 命中时优先用它对应的通道名（route_active 事件带 upstream id）。
-const KV_RE = /((?:rid|resp_id|request_id)=[A-Za-z0-9_\-]+)/g;
-
-// rid / resp_id / request_id 是用来跟上游对账的字段，标成暗色等宽，
-// 免得和正文混在一起看不清。
-function appendTextWithKv(parent, text) {
-  if (!text) return;
-  let rest = String(text);
-  let m;
-  KV_RE.lastIndex = 0;
-  while ((m = KV_RE.exec(rest)) !== null) {
-    if (m.index > 0) parent.appendChild(document.createTextNode(rest.slice(0, m.index)));
-    const s = document.createElement("span");
-    s.className = "kv";
-    s.textContent = m[1];
-    parent.appendChild(s);
-    rest = rest.slice(m.index + m[1].length);
-  }
-  if (rest) parent.appendChild(document.createTextNode(rest));
-}
-
-function highlightChannels(message, detailId) {
-  const frag = document.createDocumentFragment();
-  const map = channelColorMap();
-  if (!map.size) {
-    appendTextWithKv(frag, message);
-    return frag;
-  }
-  // 长名优先，避免"模拟通道 A"被"模拟通道"抢先匹配
-  const names = [...map.keys()].sort((a, b) => b.length - a.length);
-  let rest = message;
-  let guard = 0;
-  while (rest && guard++ < 200) {
-    let hit = null;
-    let hitIdx = -1;
-    for (const n of names) {
-      const i = rest.indexOf(n);
-      if (i >= 0 && (hitIdx < 0 || i < hitIdx)) {
-        hit = n;
-        hitIdx = i;
-      }
-    }
-    if (hitIdx < 0) {
-      appendTextWithKv(frag, rest);
-      break;
-    }
-    if (hitIdx > 0) appendTextWithKv(frag, rest.slice(0, hitIdx));
-    const s = document.createElement("span");
-    s.className = "ch-tag";
-    s.style.color = map.get(hit);
-    s.textContent = hit;
-    frag.appendChild(s);
-    rest = rest.slice(hitIdx + hit.length);
-  }
-  return frag;
-}
-
-const HINTS = {
-  protocol: "下游请求使用的 wire 协议，决定请求/响应格式与上游适配方式。",
-  listen_host: "HA Gateway 对下游（Codex）暴露的监听地址，默认只监听本机。",
-  listen_port: "转发端口。10110 是 LLM 转发口，10111 是这个管理页面。",
-  max_switches: "一个请求内最多向上游切换几次，防止来回横跳。",
-  switch_per_minute: "同一个会话在一分钟内最多切换几次。超过就不再切，避免两边来回甩。",
-  residency: "切换后至少在同一上游驻留多少秒，避免刚切就又切。",
-  budget: "请求已发出、上游尚未响应时，允许在多少秒内换上游重试。",
-  up_name: "这条上游在拓扑图里的显示名。",
-  up_provider: "上游服务商标识（例如 m.aiio.chat），用于分组与展示。",
-  up_base: "上游的 OpenAI 兼容接口根地址，例如 http://127.0.0.1:10100 或 https://api.example.com。只填到端口，不要带 /v1/responses 这类路径——网关会在其后自己拼协议路径。不写协议头时，本机回环默认 http，公网域名默认 https。",
-  up_key: "调用上游的密钥；留空表示不修改已保存的密钥。",
-};
-
 const RULE_HINTS = {
   connect_fail: "连不上上游或 DNS 解析失败时，判定该通道不可用并切换。",
   upstream_5xx: "上游返回 5xx（服务端错误）时切换。",
   upstream_429: "上游返回 429（限流或额度用尽）时切换，这通常是该换 key 的信号。",
   upstream_4xx: "上游返回 4xx（参数错误等）时切换；同一请求重发通常还是会失败，默认不切。",
+  model_not_found: "上游明确表示没有这个模型时，换同泳道的其它通道再试。",
   post_commit_break: "固定行为：请求已交给下游之后，上游断流不再切换（避免重复内容与重复计费）。",
+};
+
+const HINTS = {
+  listen_host: "网关对下游暴露的监听地址，默认只监听本机。",
+  listen_port: "转发端口。10110 是 LLM 转发口，10111 是这个管理页面。",
+  max_switches: "一个请求内最多向上游切换几次，防止来回横跳。",
+  switch_per_minute: "同一个会话在一分钟内最多切换几次。超过就不再切。",
+  residency: "切换后至少在同一上游驻留多少秒，避免刚切就又切。",
+  budget: "请求已发出、上游尚未响应时，允许在多少秒内换上游重试。",
+  up_name: "这条凭据在各泳道里显示的名称。",
+  up_provider: "上游服务商标识（例如 relay.one）；留空自动取 Base URL 域名+端口。",
+  up_base: "上游接口根地址。可带版本/厂商特征段（如 /v1beta/openai），同源归组会自动剥掉特征段；实际转发保留原样。",
+  up_key: "调用上游的密钥；编辑时留空表示不修改。",
+  channels: "勾选该凭据在哪些协议泳道创建协议口；取消勾选会移除对应协议口。各协议口的健康、锁定、统计彼此独立。",
+};
+
+const CHANNEL_COLORS = ["#2563eb", "#0d9488", "#7c3aed", "#db2777", "#65a30d", "#d97706", "#0891b2", "#4338ca"];
+
+// 图标与按钮工厂
+const ICONS = {
+  save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/>',
+  probe: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+  trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  ban: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>',
+  copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
+};
+const icon = (name) => {
+  const s = el("span", "ico");
+  s.innerHTML =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round" width="14" height="14">' +
+    (ICONS[name] || "") +
+    "</svg>";
+  return s;
+};
+const mkBtn = (cls, ico, label, title, onclick) => {
+  const b = el("button", "btn " + cls);
+  if (ico) b.appendChild(icon(ico));
+  if (label) b.appendChild(el("span", "bt", label));
+  if (title) b.title = title;
+  b.onclick = onclick;
+  return b;
 };
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok) throw new Error((await r.text()).slice(0, 300));
   return r.json();
 }
+const jsonH = () => ({ "Content-Type": "application/json" });
 
-// 轻提示：替代 alert/confirm 那种硬弹框
 function toast(msg, kind) {
   const t = el("div", "toast" + (kind ? " " + kind : ""), msg);
   document.body.appendChild(t);
@@ -214,72 +111,277 @@ function toast(msg, kind) {
   }, 2800);
 }
 
-// 往底部日志窗格写一行（探测详情这类长文本用，不弹框）
-function pushLog(level, message) {
-  const body = $("#logBody");
-  const line = el("div");
-  line.appendChild(el("span", "ts", "[" + fmtTs(Date.now() / 1000) + "] "));
-  const msg = el("span", level);
-  msg.appendChild(document.createTextNode(level.toUpperCase().padEnd(5) + " "));
-  msg.appendChild(highlightChannels(message));
-  line.appendChild(msg);
-  body.appendChild(line);
-  trimLog();
-  if ($("#logFollow").checked) body.scrollTop = body.scrollHeight;
+function fmtTs(ts) {
+  const d = new Date(ts * 1000);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
 }
 
-function trimLog() {
-  const body = $("#logBody");
-  while (body.childElementCount > MAX_LOG_LINES) {
-    body.removeChild(body.firstElementChild);
+function maskKey(key) {
+  if (!key) return "";
+  if (key.length <= 8) return "***" + key.slice(-2);
+  return key.slice(0, 4) + "***" + key.slice(-4);
+}
+// 卡片上已点击展开完整 key 的对象（重建卡片后仍保持展开）
+const revealUpKeys = new Map();     // upstream id -> full key
+const revealClientKeys = new Set(); // client key id
+
+// ---------- 全局状态 ----------
+
+let STATE = { upstreams: [], keys: [], settings: {}, running: false, metrics: null };
+let selected = null;      // {kind:"upstream"|"key"|"global", id}
+let draft = null;
+let lastStateSig = "";
+let stateLoading = false;
+let eventsLoading = false;
+let logSeen = 0;
+let lastEventId = 0;
+let logFilter = "all";
+let recentSwitchTs = [];
+let usageCache = null;
+let usageFetchedAt = 0;
+// 协议 -> {up, key, upTs, keyTs}：最近命中的上游口 / 下游口（带过期时间）
+let activeByProto = {};
+// 协议 -> {evt:{text,cls,at}, flow:{...}, lastBadge:{text,cls}}：标注状态（重建泳道后可恢复）
+let annotState = {};
+// 上一次渲染时哪些泳道处于「全池不可用」告警态（用于恢复淡出）
+let prevDead = new Set();
+// 上游 id -> {n, ts}：5 分钟窗口内的切换次数（用于 L1「切 N」徽标）
+let switchCountByUp = {};
+let hudKey = "";
+let hudLastAt = 0;
+
+let poolMenu = null;      // 模型/主机下拉菜单
+
+// 布局结果（每次渲染/缩放/滚动后重算）
+let edgeMap = new Map();  // edgeId -> edge 对象（含 path 元素）
+let cardRefs = new Map(); // "up:<uid>" / "down:<proto>:<kid>" -> 元素
+let laneRefs = {};        // protocol -> {lane, head, evt, flowEl, lastBadge, chamber, body, slot, meta, curEl}
+let hoverHL = null;       // 悬停联动高亮上下文
+let hoverRaf = 0;
+
+// ---------- 上游 / 下游 分组辅助 ----------
+
+function upstreamsOf(proto) {
+  return (STATE.upstreams || []).filter((u) => u.protocol === proto);
+}
+function groupKeyOf(u) {
+  return u.group_key || ("single:" + u.id);
+}
+// ---------- 连线分色（同组跨泳道同色，同泳道内不撞色） ----------
+let wireColorMap = new Map();
+function buildWireColorMap() {
+  const map = new Map();
+  let next = 0;
+  const laneUsed = {};
+  const alloc = (proto, key) => {
+    const used = laneUsed[proto] || (laneUsed[proto] = new Set());
+    if (map.has(key) && !used.has(map.get(key))) {
+      used.add(map.get(key));
+      return;
+    }
+    let c = "";
+    for (let n = 0; n < WIRE_PALETTE.length; n++) {
+      c = WIRE_PALETTE[next++ % WIRE_PALETTE.length];
+      if (!used.has(c)) break;
+    }
+    map.set(key, c);
+    used.add(c);
+  };
+  PROTOCOLS.forEach((proto) => upstreamsOf(proto).forEach((u) => alloc(proto, "g:" + groupKeyOf(u))));
+  PROTOCOLS.forEach((proto) => keysOf(proto).forEach((k) => alloc(proto, "k:" + k.id)));
+  wireColorMap = map;
+}
+function upWireColor(u) {
+  return wireColorMap.get("g:" + groupKeyOf(u)) || PCOLOR[u.protocol] || "#64748b";
+}
+function keyWireColor(k, proto) {
+  return wireColorMap.get("k:" + k.id) || PCOLOR[proto] || "#64748b";
+}
+function credentialProtocols(u) {
+  const gk = groupKeyOf(u);
+  const set = new Set();
+  (STATE.upstreams || []).forEach((x) => {
+    if (groupKeyOf(x) === gk && x.protocol) set.add(x.protocol);
+  });
+  if (!set.size) set.add(u.protocol);
+  return PROTOCOLS.filter((p) => set.has(p));
+}
+function credentialRows(u) {
+  const gk = groupKeyOf(u);
+  return (STATE.upstreams || []).filter((x) => groupKeyOf(x) === gk);
+}
+function keysOf(proto) {
+  return (STATE.keys || []).filter((k) => (k.allowed_protocols || PROTOCOLS).includes(proto));
+}
+function enabledProtocols() {
+  return ((STATE.settings || {}).protocols || []).filter((p) => PROTOCOLS.includes(p));
+}
+function isEnabled(proto) {
+  return enabledProtocols().includes(proto);
+}
+function laneLocks(proto) {
+  const s = STATE.settings || {};
+  let forced = (s.forced_upstream_by_protocol || {})[proto] || "";
+  if (!forced && s.forced_upstream_id) {
+    const u = (STATE.upstreams || []).find((x) => x.id === s.forced_upstream_id);
+    if (u && u.protocol === proto) forced = u.id;
   }
+  const excluded = ((s.excluded_upstreams_by_protocol || {})[proto] || []).slice();
+  (s.excluded_upstream_ids || []).forEach((id) => {
+    const u = (STATE.upstreams || []).find((x) => x.id === id);
+    if (u && u.protocol === proto && !excluded.includes(id)) excluded.push(id);
+  });
+  return { forced, excluded };
+}
+function isLocked(u) {
+  return laneLocks(u.protocol).forced === u.id;
+}
+function isExcluded(u) {
+  return laneLocks(u.protocol).excluded.includes(u.id);
+}
+function missingFields(u) {
+  const miss = [];
+  if (!u.name || !u.name.trim()) miss.push("名称");
+  if (!u.base_url || !u.base_url.trim()) miss.push("Base URL");
+  if (u.has_key === false) miss.push("API Key");
+  return miss;
+}
+function upNameOf(id) {
+  const u = (STATE.upstreams || []).find((x) => x.id === id);
+  return u ? u.name : "";
+}
+function upMetric(id) {
+  return ((STATE.metrics || {}).upstreams || {})[id] || {};
 }
 
-function jsonH() {
-  return { "Content-Type": "application/json" };
+// ---------- 当前命中（带过期） ----------
+
+const ACTIVE_UP_TTL = 15000;
+const ACTIVE_KEY_TTL = 8000;
+
+function activeUp(proto) {
+  const a = activeByProto[proto];
+  if (!a || !a.up) return "";
+  if (Date.now() - a.upTs > ACTIVE_UP_TTL) return "";
+  return a.up;
+}
+function activeKey(proto) {
+  const a = activeByProto[proto];
+  if (!a || !a.key) return "";
+  if (Date.now() - a.keyTs > ACTIVE_KEY_TTL) return "";
+  return a.key;
+}
+function setActive(proto, up, key) {
+  if (!PROTOCOLS.includes(proto)) return;
+  const a = activeByProto[proto] || (activeByProto[proto] = { up: "", key: "", upTs: 0, keyTs: 0 });
+  if (up !== undefined && up !== null) {
+    a.up = up;
+    a.upTs = Date.now();
+  }
+  if (key !== undefined && key !== null) {
+    a.key = key;
+    a.keyTs = Date.now();
+  }
+  refreshActiveVisuals();
 }
 
-// ---------- 状态 ----------
+// 实时刷新「当前命中」：卡片呼吸环、连线高亮、泳道头「当前 X」文字
+function refreshActiveVisuals() {
+  PROTOCOLS.forEach((proto) => {
+    const up = activeUp(proto);
+    const key = activeKey(proto);
+    upstreamsOf(proto).forEach((u) => {
+      const card = cardRefs.get("up:" + u.id);
+      if (card) card.classList.toggle("cur", !!up && up === u.id && u.enabled);
+    });
+    keysOf(proto).forEach((k) => {
+      const card = cardRefs.get("down:" + proto + ":" + k.id);
+      if (card) card.classList.toggle("cur", !!key && key === k.id);
+    });
+    const ref = laneRefs[proto];
+    if (ref && ref.curEl) {
+      const nm = up ? upNameOf(up) : "";
+      ref.curEl.textContent = nm ? `当前 ${nm}` : "";
+      ref.curEl.classList.toggle("off", !nm);
+    }
+  });
+  edgeMap.forEach((e) => {
+    const act = e.kind === "up" ? activeUp(e.protocol) === e.owner : activeKey(e.protocol) === e.owner;
+    if (e.active !== act) {
+      e.active = act;
+      if (e.path) e.path.setAttribute("class", wireClass(e));
+    }
+  });
+  // 卡片上的「当前」徽标随刷新同步（仅在已有卡片上切换，避免整卡重建）
+  PROTOCOLS.forEach((proto) => {
+    const activeId = activeUp(proto);
+    upstreamsOf(proto).forEach((u) => {
+      const card = cardRefs.get("up:" + u.id);
+      if (!card) return;
+      const marks = card.querySelector(".card-marks");
+      if (!marks) return;
+      let b = marks.querySelector(".badge.now");
+      const on = activeId === u.id && u.enabled;
+      if (on && !b) {
+        b = el("span", "badge now", "当前");
+        marks.insertBefore(b, marks.firstChild);
+      } else if (!on && b) {
+        b.remove();
+      }
+    });
+  });
+}
+
+// ---------- 状态轮询 ----------
 
 async function loadState() {
   if (document.hidden || stateLoading) return;
   stateLoading = true;
   try {
     const next = await api("/api/state");
-    // 状态没变就别重绘：避免每 2 秒把 DOM 拆一遍
-    // （这会让元素拾取抓不到目标、界面闪烁、输入焦点丢失）
-    // 流量指标每轮都在变，不能进签名——否则等于每 2 秒重绘整张拓扑图
     const sig = JSON.stringify(Object.assign({}, next, { metrics: null }));
     const changed = sig !== lastStateSig;
     lastStateSig = sig;
     STATE = next;
     if (changed) {
-      renderTop();
-      renderTopology();
-    }
-    // 动画走 /api/flow 的短轮询；只有 flow 接口还没成功时才用 state 兜底。
-    if (!flowReady) flowDriver.sync(next.metrics);
-    if (!isEditing()) {
-      if (changed || pendingPanel) {
-        pendingPanel = false;
-        rebuildDraft();
-        renderPanels();
+      renderHud();
+      // 模型下拉打开期间不重建泳道（否则每 2 秒轮询变化会把菜单关掉/换掉按钮）；关闭后补渲染
+      if (upModelMenu) lanesStale = true;
+      else renderLanes();
+      if (!isEditing()) {
+        buildDraft();
+        renderDrawer();
       }
-    } else if (changed) {
-      pendingPanel = true;
+    } else {
+      renderHud();
     }
-    // 用量统计单独拉：15 秒一次就够，不必跟着 2 秒一次的状态轮询
+    // 2 秒一次的状态轮询如果发现当前选中的对象被删/被改，同步抽屉（未编辑时）
+    if (!isEditing()) {
+      const need =
+        draft &&
+        ((draft.kind === "upstream" &&
+          (draft.isNew || !(STATE.upstreams || []).some((x) => x.id === draft.id))) &&
+          !draft.isNew) ||
+        (draft && draft.kind === "key" && !(STATE.keys || []).some((x) => x.id === draft.id));
+      if (need) {
+        selected = null;
+        draft = null;
+        renderLanes();
+        renderDrawer();
+      }
+    }
     if (!usageCache || Date.now() - usageFetchedAt > 15000) {
       usageFetchedAt = Date.now();
       api("/api/usage?days=7")
         .then((u) => {
           usageCache = u;
-          if (!draft) renderPanels();
+          if (!selected) renderDrawer();
         })
         .catch(() => {});
     }
   } catch (e) {
-    // 瞬时断线由下一次轮询恢复，避免把控制台刷满未处理异常。
+    // 瞬时断线由下次轮询恢复
   } finally {
     stateLoading = false;
   }
@@ -288,59 +390,1609 @@ async function loadState() {
 function isEditing() {
   const a = document.activeElement;
   if (a && (a.tagName === "INPUT" || a.tagName === "SELECT")) {
-    if (a.closest("#inline") || a.closest("#gwConsole") || a.closest("#dockBody")) return true;
+    if (a.closest("#dockBody")) return true;
   }
   return !!(draft && draft.dirty);
 }
 
-function renderTop() {
-  const s = STATE.settings;
+// ---------- HUD ----------
+
+function renderHud() {
+  refreshActiveVisuals();
+  const s = STATE.settings || {};
+  const m = STATE.metrics || {};
+  const gw = m.gateway || {};
   $("#dot").className = "dot" + (STATE.running ? "" : " off");
-  $("#addr").textContent = `${s.listen_host}:${s.listen_port}`;
-  $("#proto").textContent = s.protocol;
-  renderRouteMode();
+  $("#addr").textContent = `${s.listen_host || "—"}:${s.listen_port || "—"}`;
+  const en = enabledProtocols();
+  const chipKey = en.join(",");
+  if ($("#protoChips").dataset.sig !== chipKey) {
+    $("#protoChips").dataset.sig = chipKey;
+    const chips = $("#protoChips");
+    chips.innerHTML = "";
+    PROTOCOLS.forEach((p) => {
+      const c = el("span", "pchip" + (en.includes(p) ? "" : " off"));
+      c.style.setProperty("--pc", PCOLOR[p]);
+      c.appendChild(el("i"));
+      c.textContent = PLABEL[p];
+      c.title = `${PLABEL[p]} · ${en.includes(p) ? "已启用" : "未启用"}`;
+      chips.appendChild(c);
+    });
+  }
+  const now = Date.now() / 1000;
+  recentSwitchTs = recentSwitchTs.filter((t) => now - t <= 300);
+  const parts = [
+    ["RPS", (gw.rps || 0).toFixed(2)],
+    ["P50", `${Math.round(gw.p50_ms || 0)}ms`],
+    ["在途", String(gw.inflight || 0)],
+    ["切换·5m", String(recentSwitchTs.length)],
+    ["协议", `${en.length}/3`],
+  ];
+  const key = parts.map((p) => p.join(":")).join("|");
+  if (key === hudKey) return;
+  hudKey = key;
+  const stat = $("#hudStats");
+  stat.innerHTML = "";
+  parts.forEach(([label, val]) => {
+    const sp = el("span");
+    sp.appendChild(document.createTextNode(label + " "));
+    sp.appendChild(el("b", null, val));
+    stat.appendChild(sp);
+  });
+  // 150ms 交叉淡入，不直接跳闪
+  stat.classList.remove("swap");
+  void stat.offsetWidth;
+  stat.classList.add("swap");
 }
 
-// 画布左上角：当前是自动路由还是手动锁定到某条通道
-function renderRouteMode() {
-  const box = $("#routeMode");
-  if (!box) return;
-  const s = STATE.settings || {};
-  const forced = s.forced_upstream_id || "";
-  const excluded = s.excluded_upstream_ids || [];
-  box.classList.remove("locked", "excluded");
-  if (forced) {
-    const u = STATE.upstreams.find((x) => x.id === forced);
-    box.textContent = "路由：锁定 " + (u ? u.name : forced);
-    box.classList.add("locked");
-    box.title = "已手动锁定到「" + (u ? u.name : forced) + "」。点一下恢复自动路由。";
-  } else if (excluded.length) {
-    const names = excluded
-      .map((id) => {
-        const u = STATE.upstreams.find((x) => x.id === id);
-        return u ? u.name : id;
-      })
-      .join("、");
-    box.textContent = "路由：排除 " + excluded.length + " 条";
-    box.classList.add("excluded");
-    box.title =
-      "已排除「" + names + "」，不参与自动路由（仍会探测健康）。点一下恢复全部。";
+// ---------- 上游卡片列宽拖动（所有泳道共用） ----------
+
+let upColPref = (() => {
+  try {
+    const v = Number(localStorage.getItem("ha.upColW"));
+    return isFinite(v) && v > 0 ? Math.round(v) : 0;
+  } catch (_) {
+    return 0;
+  }
+})();
+
+// ---------- 泳道渲染 ----------
+
+function renderLanes() {
+  const wrap = $("#lanes");
+  closeUpModelMenu();
+  wrap.innerHTML = "";
+  laneRefs = {};
+  cardRefs.clear();
+  buildWireColorMap();
+  const scrollTop = wrap.scrollTop;
+
+  const stack = el("div", "lanes-stack");
+  // 共用机壳：一个进程、一个端口，内部三个彼此隔断的闸室
+  const chassis = el("div", "chassis");
+  chassis.id = "chassis";
+  const chLabel = el("div", "chassis-label");
+  chLabel.appendChild(el("b", null, "HA Gateway"));
+  chLabel.appendChild(el("span", null, "单进程 · 单端口"));
+  chassis.appendChild(chLabel);
+  const newDead = new Set();
+
+  PROTOCOLS.forEach((proto) => {
+    const enabled = isEnabled(proto);
+    const ups = upstreamsOf(proto);
+    const keys = keysOf(proto);
+    const usable = ups.filter((u) => u.enabled && u.health !== "down");
+    const healthy = ups.filter((u) => u.enabled && u.health !== "down").length;
+    const locks = laneLocks(proto);
+    const dead = enabled && !usable.length;
+    if (dead) newDead.add(proto);
+    const recovered = prevDead.has(proto) && !dead && enabled;
+
+    const lane = el("section", "lane" + (enabled ? "" : " off") + (dead ? " alert" : ""));
+    lane.dataset.proto = proto;
+
+    // 头部：左中右三列，中列与闸室列同宽留空（机壳竖框穿过这里，不遮挡头部内容）
+    const head = el("div", "lane-head");
+    const headMain = el("div", "lane-head-main");
+    headMain.appendChild(el("span", "lane-name", PLABEL[proto]));
+    headMain.appendChild(el("span", "lane-path", "POST " + PPATH[proto]));
+
+    // 模式条（锁定 + 排除合成展示，信息不丢）
+    const mode = el("div", "mode-bar");
+    const autoBtn = el("button", "mode-pill auto" + (!locks.forced && !locks.excluded.length ? " on" : ""), "自动");
+    autoBtn.type = "button";
+    autoBtn.title = "本泳道纯自动路由：健康优先 + 会话粘性 + 同池故障转移。点击清空本泳道锁定与排除。";
+    autoBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      setLaneAuto(proto);
+    };
+    mode.appendChild(autoBtn);
+    const forcedName = locks.forced ? upNameOf(locks.forced) || locks.forced : "";
+    if (locks.forced && locks.excluded.length) {
+      const p = el("button", "mode-pill locked", `锁定 ${forcedName} · 另排除 ${locks.excluded.length}`);
+      p.type = "button";
+      p.title = "本泳道优先走锁定通道，并排除了其它通道；点击解除锁定（排除保留）。";
+      p.onclick = (ev) => {
+        ev.stopPropagation();
+        setForced("", proto);
+      };
+      mode.appendChild(p);
+    } else if (locks.forced) {
+      const p = el("button", "mode-pill locked", "锁定 · " + forcedName);
+      p.type = "button";
+      p.title = "已锁定该通道；不可用时仍回退到本泳道其它通道。点击恢复自动。";
+      p.onclick = (ev) => {
+        ev.stopPropagation();
+        setForced("", proto);
+      };
+      mode.appendChild(p);
+    } else if (locks.excluded.length) {
+      const p = el("button", "mode-pill excluded", "排除 " + locks.excluded.length);
+      p.type = "button";
+      p.title = "被排除的通道不参与本泳道新请求的自动路由（仍探测健康）。点击清空排除。";
+      p.onclick = (ev) => {
+        ev.stopPropagation();
+        setExcluded([], proto);
+      };
+      mode.appendChild(p);
+    }
+    headMain.appendChild(mode);
+
+    // 右侧元信息（机壳右侧）：配置片段 + 当前/Key/最近事件
+    const meta = el("span", "lane-meta");
+    const snippet = el("button", "lane-snippet", PSNIPPET[proto]);
+    snippet.type = "button";
+    snippet.title = `接入地址（点击复制）：${PPATH[proto]} · ${PSNIPPET[proto]}`;
+    snippet.onclick = (ev) => {
+      ev.stopPropagation();
+      copyPlain(PSNIPPET[proto], `[${PLABEL[proto]}] 已复制接入地址：${PSNIPPET[proto]}`);
+    };
+    meta.appendChild(snippet);
+    const stats = el("span", "lane-stats");
+    const curEl = el("span", "lane-cur");
+    const aName = activeUp(proto) ? upNameOf(activeUp(proto)) : "";
+    curEl.textContent = aName ? `当前 ${aName}` : "";
+    if (!aName) curEl.classList.add("off");
+    stats.appendChild(curEl);
+    stats.appendChild(el("span", null, `Key ${keys.length}`));
+    const lastBadge = el("span", "l1-last");
+    lastBadge.title = "最近一次事件标注收成后的 L1 徽标";
+    stats.appendChild(lastBadge);
+    meta.appendChild(stats);
+    head.appendChild(headMain);
+    head.appendChild(meta);
+    lane.appendChild(head);
+
+    // ---- 池子与闸室占位 ----
+    const body = el("div", "lane-body" + (dead ? " dead" : ""));
+
+    const poolUp = el("div", "pool pool-up");
+    ups.forEach((u) => {
+      const card = buildUpCard(u, proto);
+      cardRefs.set("up:" + u.id, card);
+      poolUp.appendChild(card);
+    });
+    const addUp = el("div", "card add up");
+    const au = el("div", "plus", "＋");
+    addUp.appendChild(au);
+    addUp.appendChild(el("div", "add-t", "添加上游供应商"));
+    addUp.title = "新增上游凭据（可勾选对接多个协议通道）";
+    addUp.onclick = (ev) => {
+      ev.stopPropagation();
+      newUpstream(proto);
+    };
+    poolUp.appendChild(addUp);
+    body.appendChild(poolUp);
+
+    // 中央列只做占位；真实闸室由共用机壳覆盖在此槽位上
+    const slot = el("div", "chamber-slot");
+    slot.dataset.proto = proto;
+    body.appendChild(slot);
+
+    const poolDown = el("div", "pool pool-down");
+    keys.forEach((k) => {
+      const card = buildKeyCard(k, proto);
+      cardRefs.set("down:" + proto + ":" + k.id, card);
+      poolDown.appendChild(card);
+    });
+    const addKey = el("div", "card add down");
+    addKey.appendChild(el("div", "plus", "＋"));
+    addKey.appendChild(el("div", "add-t", "下游API-KEY"));
+    addKey.title = "新增下游 Key（默认允许全部三路，可勾选）";
+    addKey.onclick = (ev) => {
+      ev.stopPropagation();
+      newKey(proto);
+    };
+    poolDown.appendChild(addKey);
+    body.appendChild(poolDown);
+
+    lane.appendChild(body);
+
+    // L2 事件标注 + 流动标注：固定在闸室旁的槽位（每条泳道各一组，互不重叠）
+    const slots = el("div", "lane-slots");
+    const evt = el("span", "lane-evt");
+    const flowEl = el("span", "lane-evt flow");
+    slots.appendChild(evt);
+    slots.appendChild(flowEl);
+    lane.appendChild(slots);
+
+    stack.appendChild(lane);
+
+    // 闸室（放在共用机壳里，位置由 layoutChassis 对齐槽位）
+    const chamber = el("div", "chamber" + (enabled ? "" : " off") + (dead ? " alert" : ""));
+    chamber.style.setProperty("--pc", PCOLOR[proto]);
+    chamber.dataset.proto = proto;
+    // 协议启用开关：放进对应闸室块顶部
+    const chSwitch = el("div", "chamber-switch");
+    const sw = el("button", "switch" + (enabled ? " on" : ""));
+    sw.type = "button";
+    sw.title = enabled ? "停用该协议泳道（立即生效，无需重启）" : "启用该协议泳道（立即生效，无需重启）";
+    sw.appendChild(el("span", "track"));
+    sw.appendChild(el("span", null, enabled ? "已启用" : "未启用"));
+    sw.onclick = (ev) => {
+      ev.stopPropagation();
+      toggleLane(proto);
+    };
+    chSwitch.appendChild(sw);
+    chamber.appendChild(chSwitch);
+    chamber.appendChild(el("div", "chamber-name", `闸室 · ${PLABEL[proto]}`));
+    // 健康计数与上游数合并：健康 x/上游 y
+    const sub = el("div", "chamber-sub", `健康${healthy}/上游${ups.length}`);
+    sub.title = `本泳道健康且已启用的通道数 ${healthy} / 上游通道总数 ${ups.length}`;
+    chamber.appendChild(sub);
+    if (dead) {
+      chamber.appendChild(el("div", "chamber-badge alert", "无可用上游 · 502"));
+    } else if (!enabled) {
+      chamber.appendChild(el("div", "chamber-badge off", "未启用 · 404"));
+    } else if (locks.forced) {
+      chamber.appendChild(el("div", "chamber-badge", "已锁定"));
+    } else if (locks.excluded.length) {
+      chamber.appendChild(el("div", "chamber-badge", "排除 " + locks.excluded.length));
+    }
+    if (recovered) {
+      chamber.classList.add("recovered");
+      const rb = el("div", "chamber-badge recovered", "已恢复");
+      chamber.appendChild(rb);
+      setTimeout(() => {
+        chamber.classList.remove("recovered");
+        rb.remove();
+      }, 1200);
+    }
+    chamber.onclick = (ev) => {
+      ev.stopPropagation();
+      selectObject("global", "global");
+    };
+    chassis.appendChild(chamber);
+
+    laneRefs[proto] = { lane, head, evt, flowEl, lastBadge, chamber, body, slot, meta, curEl };
+    paintEvt(proto);
+    paintFlow(proto);
+    paintBadge(proto);
+  });
+
+  if (upColPref > 0) stack.style.setProperty("--up-w", upColPref + "px");
+
+  wrap.appendChild(stack);
+  wrap.appendChild(chassis);
+  prevDead = newDead;
+
+  const any = (STATE.upstreams || []).length;
+  $("#emptyHint").classList.toggle("hidden", any > 0);
+  wrap.scrollTop = scrollTop;
+
+  // 布局连线（等 DOM 完成后）
+  requestAnimationFrame(() => layoutWires());
+}
+
+// ---------- 模型下拉菜单（自绘：选中项可完整显示并自动换行） ----------
+
+let upModelMenu = null;
+let lanesStale = false;
+function flushStaleLanes() {
+  if (!lanesStale || upModelMenu) return;
+  lanesStale = false;
+  renderLanes();
+}
+function closeUpModelMenu() {
+  if (!upModelMenu) return;
+  const m = upModelMenu;
+  upModelMenu = null;
+  if (m._cleanup) m._cleanup();
+  m.remove();
+  if (lanesStale) requestAnimationFrame(flushStaleLanes);
+}
+function openUpModelMenu(anchor, items, current, onPick) {
+  closeUpModelMenu();
+  const menu = el("div", "picker-menu up-model-menu");
+  menu.setAttribute("role", "listbox");
+  items.forEach((mid) => {
+    const it = el("button", "picker-item" + (mid === current ? " on" : ""), mid);
+    it.type = "button";
+    it.title = mid;
+    it.setAttribute("role", "option");
+    if (mid === current) it.setAttribute("aria-selected", "true");
+    it.onclick = (ev) => {
+      ev.stopPropagation();
+      closeUpModelMenu();
+      onPick(mid);
+    };
+    menu.appendChild(it);
+  });
+  document.body.appendChild(menu);
+  const place = () => {
+    if (!anchor.isConnected) {
+      closeUpModelMenu();
+      return;
+    }
+    const r = anchor.getBoundingClientRect();
+    const mw = Math.min(Math.max(r.width, 220), Math.min(380, window.innerWidth - 16));
+    menu.style.width = mw + "px";
+    menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - mw - 8)) + "px";
+    const mh = menu.offsetHeight;
+    const below = window.innerHeight - r.bottom - 8;
+    if (mh > below && r.top - 8 > below) {
+      menu.style.top = Math.max(8, r.top - mh - 3) + "px";
+    } else {
+      menu.style.top = r.bottom + 3 + "px";
+    }
+  };
+  place();
+  const onDoc = (ev) => {
+    if (menu.contains(ev.target) || anchor.contains(ev.target)) return;
+    closeUpModelMenu();
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") closeUpModelMenu();
+  };
+  // 仅跟随锚点重定位，不因无关滚动（日志自动滚动、泳道/菜单自身滚动）关闭菜单
+  let placeRaf = 0;
+  const onScroll = (ev) => {
+    const t = ev && ev.target;
+    if (t && (t === menu || (t.nodeType === 1 && menu.contains(t)))) return;
+    if (placeRaf) return;
+    placeRaf = requestAnimationFrame(() => {
+      placeRaf = 0;
+      place();
+    });
+  };
+  const onResize = () => closeUpModelMenu();
+  // 菜单内容不超高时，滚轮在菜单上不带动页面滚动；超高时用 overscroll-behavior 防止滚到底链式滚动页面
+  const onWheel = (ev) => {
+    ev.stopPropagation();
+    if (menu.scrollHeight <= menu.clientHeight + 1) ev.preventDefault();
+  };
+  document.addEventListener("pointerdown", onDoc, true);
+  document.addEventListener("keydown", onKey, true);
+  window.addEventListener("scroll", onScroll, true);
+  window.addEventListener("resize", onResize);
+  menu.addEventListener("wheel", onWheel, { passive: false });
+  menu._cleanup = () => {
+    if (placeRaf) cancelAnimationFrame(placeRaf);
+    document.removeEventListener("pointerdown", onDoc, true);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("scroll", onScroll, true);
+    window.removeEventListener("resize", onResize);
+    menu.removeEventListener("wheel", onWheel);
+  };
+  upModelMenu = menu;
+}
+
+function copyPlain(text, okMsg) {
+  const fallback = () => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.top = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      if (ok) toast(okMsg);
+      else toast("复制失败，请手动选择复制", "warn");
+    } catch (_) {
+      toast("复制失败，请手动选择复制", "warn");
+    }
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(okMsg), fallback);
   } else {
-    box.textContent = "路由：自动";
-    box.title = "自动路由：健康优先 + 会话粘性 + 故障转移。点一下打开网关设置。";
+    fallback();
   }
 }
 
-// ---------- 草稿 ----------
+function buildUpCard(u, proto) {
+  const card = el("div", "card up");
+  card.dataset.id = u.id;
+  card.style.setProperty("--pc", PCOLOR[proto]);
+  card.style.setProperty("--wc", upWireColor(u));
+  const forced = isLocked(u);
+  const excluded = isExcluded(u);
+  const active = activeUp(proto) === u.id;
+  const m = upMetric(u.id);
+  const draining = (excluded || !u.enabled) && (m.inflight || 0) + (m.streaming || 0) > 0;
+  const cool = Number(u.cooldown_s || 0);
+  const sw = switchCountByUp[u.id];
+  const swN = sw && Date.now() - sw.ts < 300000 ? sw.n : 0;
+  card.classList.toggle("locked", forced);
+  card.classList.toggle("excluded", excluded && !forced);
+  card.classList.toggle("draining", draining);
+  card.classList.toggle("cur", active && u.enabled);
+  card.classList.toggle("bad", u.health === "down" || u.health === "degraded");
+  if (selected && selected.kind === "upstream" && selected.id === u.id) card.classList.add("sel");
+  if (forced && !active) card.classList.add("dim");
 
-function rebuildDraft() {
+  const top = el("div", "card-top");
+  const hdot = el("span", "health-dot" + (u.health === "down" ? " down" : u.health === "degraded" ? " deg" : ""));
+  hdot.title = { healthy: "健康", degraded: "降级：最近有失败但仍可用", down: "不可用：已退出自动路由候选" }[u.health] || "健康";
+  top.appendChild(hdot);
+  const name = el("div", "card-name", u.name);
+  name.title = `${u.name} · ${u.provider || "—"} · ${u.base_url || ""}`;
+  top.appendChild(name);
+
+  // 第一排：通道名右侧的模型下拉（自绘：完整显示选中模型，宽度受限时自动换行）
+  const modelList = Array.from(new Set([u.model, ...(u.models || [])].filter(Boolean)));
+  const modelBtn = el("button", "up-model");
+  modelBtn.type = "button";
+  modelBtn.setAttribute("aria-label", "模型");
+  modelBtn.setAttribute("aria-haspopup", "listbox");
+  const modelText = el("span", "up-model-text");
+  const modelCaret = el("span", "up-model-caret", "▾");
+  modelBtn.appendChild(modelText);
+  modelBtn.appendChild(modelCaret);
+  if (!modelList.length) {
+    modelBtn.disabled = true;
+    modelText.textContent = "先拉取模型";
+    modelCaret.style.visibility = "hidden";
+    modelBtn.title = "暂无模型清单，先点下方「拉取模型」";
+  } else {
+    modelText.textContent = u.model || "选模型…";
+    modelBtn.title = `模型：${u.model || "未选"}（点开选择，共 ${modelList.length} 个）`;
+  }
+  modelBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    if (modelBtn.disabled) return;
+    openUpModelMenu(modelBtn, modelList, u.model || "", async (val) => {
+      if (!val || val === (u.model || "")) return;
+      try {
+        await api(`/api/upstreams/${encodeURIComponent(u.id)}`, {
+          method: "PUT",
+          body: JSON.stringify({ model: val }),
+        });
+        toast(`已切换模型：${val}`);
+        await loadState();
+      } catch (e) {
+        toast("切换模型失败：" + (e.message || e), "warn");
+      }
+    });
+  };
+  top.appendChild(modelBtn);
+
+  const marks = el("div", "card-marks");
+  if (active && u.enabled) marks.appendChild(el("span", "badge now", "当前"));
+  if (u.health === "down") marks.appendChild(el("span", "badge down", "断"));
+  else if (u.health === "degraded") marks.appendChild(el("span", "badge deg", "降"));
+  if (cool > 0 && u.enabled) {
+    const b = el("span", "badge cool", `冷却 ${Math.ceil(cool)}s`);
+    b.title = "失败后处于最小驻留冷却期，暂时不参与候选排序";
+    marks.appendChild(b);
+  }
+  if (forced) marks.appendChild(el("span", "badge lock", "锁"));
+  if (excluded && !forced) marks.appendChild(el("span", "badge ex", "排"));
+  if (draining) {
+    const b = el("span", "badge drain", "排空");
+    b.title = "已退出新请求候选，尚有在途流量跑完";
+    marks.appendChild(b);
+  }
+  if (swN > 0) {
+    const b = el("span", "badge sw", `切 ${swN}`);
+    b.title = `最近 5 分钟该通道作为失败源触发切换 ${swN} 次`;
+    marks.appendChild(b);
+  }
+  const missing = missingFields(u);
+  if (missing.length) {
+    const b = el("span", "badge warn", "!");
+    b.title = "信息未填完：" + missing.join("、");
+    marks.appendChild(b);
+  }
+  top.appendChild(marks);
+  card.appendChild(top);
+
+  // 第三排：IP / KEY 两列表格；KEY 默认掩码，「显示」后出现「复制」按钮
+  const kv = el("div", "card-sub up-kv");
+  kv.appendChild(el("span", "cs-host", u.provider || "—"));
+  const keyCell = el("span", "cs-key-cell");
+  const keySpan = el("span", "cs-key");
+  const keyActs = el("span", "key-acts");
+  keyCell.appendChild(keySpan);
+  keyCell.appendChild(keyActs);
+  if (u.has_key) {
+    let revealed = revealUpKeys.has(u.id);
+    const showBtn = el("button", "mini key-act", "");
+    showBtn.type = "button";
+    showBtn.title = "显示 / 隐藏完整 key";
+    const copyBtn = el("button", "mini key-act copy", "复制");
+    copyBtn.type = "button";
+    copyBtn.title = "复制完整 key";
+    keyActs.appendChild(showBtn);
+    keyActs.appendChild(copyBtn);
+    const paintKey = () => {
+      if (revealed) {
+        keySpan.textContent = revealUpKeys.get(u.id) || u.key_mask || ("***" + u.key_tail);
+        keySpan.classList.add("revealed");
+        showBtn.textContent = "隐藏";
+        copyBtn.hidden = false;
+      } else {
+        keySpan.textContent = u.key_mask || ("***" + u.key_tail);
+        keySpan.classList.remove("revealed");
+        showBtn.textContent = "显示";
+        copyBtn.hidden = true;
+      }
+    };
+    showBtn.onclick = async (ev) => {
+      ev.stopPropagation();
+      if (revealed) {
+        revealed = false;
+        revealUpKeys.delete(u.id);
+        paintKey();
+        requestAnimationFrame(() => layoutWires());
+        return;
+      }
+      try {
+        const res = await api(`/api/upstreams/${encodeURIComponent(u.id)}/key`);
+        const full = res.key || "";
+        if (!full) {
+          toast("该凭据未填写 key", "warn");
+          return;
+        }
+        revealUpKeys.set(u.id, full);
+        revealed = true;
+        paintKey();
+        requestAnimationFrame(() => layoutWires());
+      } catch (e) {
+        toast("读取完整 key 失败：" + (e.message || e), "warn");
+      }
+    };
+    copyBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      const full = revealUpKeys.get(u.id) || "";
+      if (full) copyPlain(full, "已复制完整 key");
+    };
+    paintKey();
+  } else {
+    keySpan.textContent = "未填 Key";
+  }
+  kv.appendChild(keyCell);
+
+  // 第二排：快捷操作按钮（常显）：编辑 / 锁定 / 排除 / 拉取模型 / 测试
+  const acts = el("div", "card-acts");
+  const act = (label, title, fn, on) => {
+    const b = el("button", "mini act" + (on ? " on" : ""), label);
+    b.type = "button";
+    b.title = title;
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      fn();
+    };
+    return b;
+  };
+  acts.appendChild(act("编辑", "打开抽屉编辑这条凭据", () => selectObject("upstream", u.id)));
+  acts.appendChild(
+    act(forced ? "解锁" : "锁定", forced ? "取消本泳道锁定，恢复自动路由" : "本泳道优先走这条通道", () => setForced(forced ? "" : u.id, proto), forced)
+  );
+  acts.appendChild(
+    act(excluded ? "取排" : "排除", excluded ? "取消排除，放回自动候选池" : "本泳道自动路由排除这条通道（仍探测健康）", async () => {
+      const cur = laneLocks(proto).excluded.slice();
+      const next = excluded ? cur.filter((x) => x !== u.id) : cur.concat([u.id]);
+      await setExcluded(next, proto);
+    }, excluded)
+  );
+  acts.appendChild(act("拉取模型", "向上游拉取 /v1/models（只读）", () => fetchModels(u.id)));
+  acts.appendChild(act("测试", "用当前模型发一次最小请求（可能计费）", () => probeUpstream(u.id, u.model)));
+  card.appendChild(acts);
+  card.appendChild(kv);
+  if (!u.enabled) card.appendChild(el("div", "card-sub up-off", "已停用 · 不参与路由"));
+  const port = el("span", "port");
+  port.title = `${PLABEL[proto]} 协议口`;
+  card.appendChild(port);
+
+  card.onclick = (ev) => {
+    ev.stopPropagation();
+    selectObject("upstream", u.id);
+  };
+  return card;
+}
+
+function buildKeyCard(k, proto) {
+  const card = el("div", "card down");
+  card.dataset.id = k.id;
+  card.style.setProperty("--pc", PCOLOR[proto]);
+  card.style.setProperty("--wc", keyWireColor(k, proto));
+  if (selected && selected.kind === "key" && selected.id === k.id) card.classList.add("sel");
+  if (activeKey(proto) === k.id) card.classList.add("cur");
+  const top = el("div", "card-top");
+  const name = el("div", "card-name", k.label);
+  top.appendChild(name);
+  top.appendChild(el("div", "card-marks"));
+  card.appendChild(top);
+  // key 行：默认 首4+***+尾4 掩码；「显示」展开完整 key 并出现「复制」按钮，过长自动换行
+  const kline = el("div", "card-sub cs-keyline");
+  const keyCell = el("span", "cs-key-cell");
+  const kspan = el("span", "cs-key", revealClientKeys.has(k.id) ? k.key : maskKey(k.key));
+  if (revealClientKeys.has(k.id)) kspan.classList.add("revealed");
+  const kacts = el("span", "key-acts");
+  const kshow = el("button", "mini key-act", revealClientKeys.has(k.id) ? "隐藏" : "显示");
+  kshow.type = "button";
+  kshow.title = "显示 / 隐藏完整 key";
+  const kcopy = el("button", "mini key-act copy", "复制");
+  kcopy.type = "button";
+  kcopy.title = "复制完整 key";
+  kcopy.hidden = !revealClientKeys.has(k.id);
+  const paintK = () => {
+    const on = revealClientKeys.has(k.id);
+    kspan.textContent = on ? k.key : maskKey(k.key);
+    kspan.classList.toggle("revealed", on);
+    kshow.textContent = on ? "隐藏" : "显示";
+    kcopy.hidden = !on;
+  };
+  kshow.onclick = (ev) => {
+    ev.stopPropagation();
+    if (revealClientKeys.has(k.id)) revealClientKeys.delete(k.id);
+    else revealClientKeys.add(k.id);
+    paintK();
+    requestAnimationFrame(() => layoutWires());
+  };
+  kcopy.onclick = (ev) => {
+    ev.stopPropagation();
+    if (k.key) copyPlain(k.key, "已复制完整 key");
+  };
+  kacts.appendChild(kshow);
+  kacts.appendChild(kcopy);
+  keyCell.appendChild(kspan);
+  keyCell.appendChild(kacts);
+  kline.appendChild(keyCell);
+  card.appendChild(kline);
+  const allowed = k.allowed_protocols || PROTOCOLS;
+  card.appendChild(el("div", "card-sub", `允许 ${allowed.length} 通道 · ${PLABEL[proto]} 协议口`));
+  const port = el("span", "port");
+  port.title = `${PLABEL[proto]} 下游口`;
+  card.appendChild(port);
+  card.onclick = (ev) => {
+    ev.stopPropagation();
+    selectObject("key", k.id);
+  };
+  return card;
+}
+
+// ---------- 标注层（L1 徽标 / L2 事件标注 / 流动标注） ----------
+
+function paintEvt(proto) {
+  const ref = laneRefs[proto];
+  if (!ref || !ref.evt) return;
+  const st = annotState[proto] || {};
+  if (st.evt) {
+    ref.evt.textContent = st.evt.text;
+    ref.evt.className = "lane-evt show " + (st.evt.cls || "info");
+  } else {
+    ref.evt.textContent = "";
+    ref.evt.className = "lane-evt";
+  }
+}
+function paintFlow(proto) {
+  const ref = laneRefs[proto];
+  if (!ref || !ref.flowEl) return;
+  const st = annotState[proto] || {};
+  if (st.flow) {
+    ref.flowEl.textContent = st.flow.text;
+    ref.flowEl.className = "lane-evt flow show " + (st.flow.cls || "info");
+  } else {
+    ref.flowEl.textContent = "";
+    ref.flowEl.className = "lane-evt flow";
+  }
+}
+function paintBadge(proto) {
+  const ref = laneRefs[proto];
+  if (!ref || !ref.lastBadge) return;
+  const st = annotState[proto] || {};
+  if (st.lastBadge) {
+    ref.lastBadge.textContent = st.lastBadge.text;
+    ref.lastBadge.className = "l1-last show " + (st.lastBadge.cls || "info");
+    ref.lastBadge.title = "最近一次事件：" + (st.lastBadge.full || st.lastBadge.text);
+  } else {
+    ref.lastBadge.textContent = "";
+    ref.lastBadge.className = "l1-last";
+  }
+}
+
+// 三条泳道的临时标注上下错开约 200ms 入场
+const laneShownAt = {};
+
+function shortLabel(text, cls) {
+  const t = String(text || "");
+  const m = t.match(/\b(4\d\d|5\d\d)\b/);
+  if (m) return m[1];
+  if (/全池不可用|无可用上游/.test(t)) return "502";
+  if (/超时/.test(t)) return "超时";
+  if (/取消/.test(t)) return "取消";
+  if (/切至/.test(t)) return "切";
+  return t.slice(0, 6) || (cls === "bad" ? "!" : "·");
+}
+
+// L2 事件标注：160ms 滑入、停留 3s、收成 L1 徽标；同泳道 2Hz 节流
+function annotate(proto, text, cls) {
+  if (!PROTOCOLS.includes(proto) || !text) return;
+  const st = annotState[proto] || (annotState[proto] = {});
+  const now = Date.now();
+  if (st.evt && now - st.evt.at < 500) {
+    clearTimeout(st.evtPending);
+    st.evtPending = setTimeout(() => annotate(proto, text, cls), 500 - (now - st.evt.at));
+    return;
+  }
+  st.evt = { text, cls: cls || "info", at: now };
+  // 跨泳道错峰 200ms 入场
+  const others = Object.keys(laneShownAt).filter((p) => p !== proto);
+  const recent = others.length ? Math.max(...others.map((p) => laneShownAt[p] || 0)) : 0;
+  const delay = recent && now - recent < 200 ? 200 - (now - recent) : 0;
+  laneShownAt[proto] = now + delay;
+  const show = () => {
+    if (annotState[proto] && annotState[proto].evt === st.evt) paintEvt(proto);
+  };
+  if (delay) setTimeout(show, delay);
+  else show();
+  clearTimeout(st.evtTimer);
+  st.evtTimer = setTimeout(() => {
+    if (!annotState[proto] || annotState[proto].evt !== st.evt) return;
+    st.lastBadge = { text: shortLabel(text, cls), cls: cls || "info", full: text };
+    st.evt = null;
+    paintEvt(proto);
+    paintBadge(proto);
+  }, 3000);
+}
+
+// 流动标注：固定槽位，2Hz 更新，空闲 1.5s 隐藏
+function flowNote(proto, text, cls) {
+  if (!PROTOCOLS.includes(proto) || !text) return;
+  const st = annotState[proto] || (annotState[proto] = {});
+  const now = Date.now();
+  if (st.flow && now - st.flow.at < 500) {
+    clearTimeout(st.flowPending);
+    st.flowPending = setTimeout(() => flowNote(proto, text, cls), 500 - (now - st.flow.at));
+    return;
+  }
+  st.flow = { text, cls: cls || "info", at: now };
+  paintFlow(proto);
+  clearTimeout(st.flowTimer);
+  st.flowTimer = setTimeout(() => {
+    if (!annotState[proto] || annotState[proto].flow !== st.flow) return;
+    st.flow = null;
+    paintFlow(proto);
+  }, 1500);
+}
+
+// ---------- 连线布局与同源联系线 ----------
+
+function relRect(node, base) {
+  const r = node.getBoundingClientRect();
+  return {
+    left: r.left - base.left,
+    right: r.right - base.left,
+    top: r.top - base.top,
+    bottom: r.bottom - base.top,
+    width: r.width,
+    height: r.height,
+    cx: r.left - base.left + r.width / 2,
+    cy: r.top - base.top + r.height / 2,
+  };
+}
+
+// 共用机壳：把三个闸室对齐到各泳道中央槽位，外框包住三室与顶标
+function layoutChassis() {
+  const wrap = $("#lanes");
+  const chassis = $("#chassis");
+  if (!wrap || !chassis) return;
+  const base = wrap.getBoundingClientRect();
+  let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+  const slots = [];
+  PROTOCOLS.forEach((proto) => {
+    const refs = laneRefs[proto];
+    if (!refs || !refs.slot) return;
+    const r = relRect(refs.slot, base);
+    if (!r.width && !r.height) return;
+    // 闸室高度保持紧凑（不随卡片池行数拉长），在槽位内垂直居中；宽度取满中列（内缩 9px 让出机壳边）
+    const chH = Math.max(82, Math.min(r.height, 96));
+    const chTop = r.top + Math.max(0, (r.height - chH) / 2);
+    slots.push({ proto, r, chH, chTop });
+    left = Math.min(left, r.left);
+    right = Math.max(right, r.right);
+    // 机壳上下撑满三条泳道整体（从第一泳道顶到最后泳道底）
+    if (refs.lane) {
+      const lr = relRect(refs.lane, base);
+      top = Math.min(top, lr.top);
+      bottom = Math.max(bottom, lr.bottom);
+    } else {
+      top = Math.min(top, chTop);
+      bottom = Math.max(bottom, chTop + chH);
+    }
+  });
+  if (!slots.length || !isFinite(left) || right - left < 40) return;
+  const H = bottom - top;
+  chassis.style.left = left + wrap.scrollLeft + "px";
+  chassis.style.top = top + wrap.scrollTop + "px";
+  chassis.style.width = right - left + "px";
+  chassis.style.height = H + "px";
+  // 不再用 mask 挖空头部：泳道头中列与机壳同宽留空，机壳完整贯通上下
+  chassis.style.webkitMaskImage = "";
+  chassis.style.maskImage = "";
+  slots.forEach(({ proto, r, chH, chTop }) => {
+    const refs = laneRefs[proto];
+    const ch = refs && refs.chamber;
+    if (!ch) return;
+    ch.style.left = r.left - left + 9 + "px";
+    ch.style.top = chTop - top + "px";
+    ch.style.width = Math.max(96, r.width - 18) + "px";
+    ch.style.height = chH + "px";
+  });
+}
+
+// 连线悬停详情（只悬停显示，不遮卡片与端口）
+function wireTip() {
+  let tip = $("#wireTip");
+  if (!tip) {
+    tip = el("div", "wire-tip");
+    tip.id = "wireTip";
+    $("#stage").appendChild(tip);
+  }
+  return tip;
+}
+function moveWireTip(ev) {
+  const tip = $("#wireTip");
+  if (!tip) return;
+  const stage = $("#stage");
+  const r = stage.getBoundingClientRect();
+  const x = Math.min(r.width - 210, Math.max(6, ev.clientX - r.left + 12));
+  const y = Math.min(r.height - 54, Math.max(6, ev.clientY - r.top + 12));
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
+}
+function showWireTip(edge, ev) {
+  const tip = wireTip();
+  const m = STATE.metrics || {};
+  const lines = [];
+  if (edge.kind === "up") {
+    const u = (STATE.upstreams || []).find((x) => x.id === edge.owner);
+    const um = ((m.upstreams || {})[edge.owner]) || {};
+    lines.push(`${PLABEL[edge.protocol]} · 上游 ${u ? u.name : edge.owner}`);
+    lines.push(`在途 ${um.inflight || 0} · 流式 ${um.streaming || 0} · P95 ${Math.round(um.p95_ms || 0)}ms`);
+  } else {
+    const k = (STATE.keys || []).find((x) => x.id === edge.owner);
+    const cm = (((m.clients_proto || {})[edge.protocol]) || {})[edge.owner] || {};
+    lines.push(`${PLABEL[edge.protocol]} · 下游 ${k ? k.label : edge.owner}`);
+    lines.push(`等待 ${cm.waiting || 0} · 流式 ${cm.streaming || 0}`);
+  }
+  lines.push("点击查看详情");
+  tip.innerHTML = "";
+  lines.forEach((t, i) => tip.appendChild(el("div", i === 0 ? "tip-main" : "tip-sub", t)));
+  tip.classList.add("show");
+  moveWireTip(ev);
+}
+function hideWireTip() {
+  const tip = $("#wireTip");
+  if (tip) tip.classList.remove("show");
+}
+
+// 折线（Manhattan）走线路径，拐角做小圆角
+function polyPath(pts, rad = 5) {
+  if (!pts || pts.length < 2) return "";
+  let d = `M ${pts[0][0]} ${pts[0][1]}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [px, py] = pts[i - 1];
+    const [cx, cy] = pts[i];
+    const [nx, ny] = pts[i + 1];
+    const l1 = Math.hypot(cx - px, cy - py);
+    const l2 = Math.hypot(nx - cx, ny - cy);
+    if (l1 < 0.5 || l2 < 0.5) { d += ` L ${cx} ${cy}`; continue; }
+    const r1 = Math.min(rad, l1 / 2);
+    const r2 = Math.min(rad, l2 / 2);
+    const ax = cx + ((px - cx) / l1) * r1;
+    const ay = cy + ((py - cy) / l1) * r1;
+    const bx = cx + ((nx - cx) / l2) * r2;
+    const by = cy + ((ny - cy) / l2) * r2;
+    d += ` L ${ax} ${ay} Q ${cx} ${cy} ${bx} ${by}`;
+  }
+  const last = pts[pts.length - 1];
+  return d + ` L ${last[0]} ${last[1]}`;
+}
+
+// ---- 上游列宽可拖动：--up-w 控制头/身三列网格的左列宽度 ----
+function upColBounds() {
+  const body = document.querySelector("#lanes .lane-body");
+  const pool = document.querySelector("#lanes .lane .pool-up");
+  if (!body || !pool) return null;
+  const bcs = getComputedStyle(body);
+  const pcs = getComputedStyle(pool);
+  const br = body.getBoundingClientRect();
+  const padL = parseFloat(bcs.paddingLeft) || 0;
+  const padR = parseFloat(bcs.paddingRight) || 0;
+  const bgap = parseFloat(bcs.columnGap) || 0;
+  let chW = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--chamber-w"));
+  if (!isFinite(chW) || chW <= 0) chW = 140;
+  const rail = parseFloat(pcs.paddingLeft) || 0;
+  const ugap = parseFloat(pcs.columnGap) || 0;
+  const avail = Math.max(120, br.width - padL - padR);
+  const narrow = window.matchMedia("(max-width: 640px)").matches;
+  let maxCols = 1;
+  document.querySelectorAll("#lanes .pool-up").forEach((p) => {
+    const c = Number(p.dataset.cols || 0);
+    if (c > maxCols) maxCols = c;
+  });
+  const minCard = narrow ? 150 : 176;
+  const maxCard = narrow ? 300 : 460;
+  const minW = rail + (maxCols - 1) * ugap + maxCols * minCard;
+  const minRight = Math.min(330, Math.max(180, avail * 0.3));
+  let maxW = avail - bgap * 2 - chW - minRight;
+  maxW = Math.min(maxW, rail + (maxCols - 1) * ugap + maxCols * maxCard);
+  return { minW, maxW: Math.max(minW, maxW) };
+}
+
+function syncUpCol() {
+  const stack = document.querySelector("#lanes .lanes-stack");
+  if (!stack) return;
+  if (!upColPref) {
+    stack.style.removeProperty("--up-w");
+    return;
+  }
+  const b = upColBounds();
+  const w = b ? Math.max(b.minW, Math.min(b.maxW, upColPref)) : upColPref;
+  stack.style.setProperty("--up-w", Math.round(w) + "px");
+}
+
+// 上游网格按「默认对称列宽」均衡分列（列数只随窗口变化，不随拖动突变；
+// 拖动只改 --up-w，列内卡片等宽伸缩，右边缘始终落在拖动线上）
+function layoutUpGrids() {
+  const rootCS = getComputedStyle(document.documentElement);
+  let minCard = parseFloat(rootCS.getPropertyValue("--up-card-min"));
+  if (!isFinite(minCard) || minCard <= 0) minCard = 236;
+  const body = document.querySelector("#lanes .lane-body");
+  let defColW = 0;
+  if (body) {
+    const bcs = getComputedStyle(body);
+    const bw = body.clientWidth - (parseFloat(bcs.paddingLeft) || 0) - (parseFloat(bcs.paddingRight) || 0);
+    const bgap = parseFloat(bcs.columnGap) || 0;
+    let chW = parseFloat(rootCS.getPropertyValue("--chamber-w"));
+    if (!isFinite(chW) || chW <= 0) chW = 140;
+    defColW = Math.max(80, (bw - bgap * 2 - chW) / 2);
+  }
+  document.querySelectorAll("#lanes .pool-up").forEach((pool) => {
+    const kids = [...pool.children];
+    const n = kids.length;
+    if (!n) return;
+    const cs = getComputedStyle(pool);
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const gap = parseFloat(cs.columnGap) || 0;
+    const avail = Math.max(60, defColW - padL);
+    if (n === 1 && kids[0].classList.contains("add")) {
+      // 空泳道只有一张 ＋凭据：保持小卡形态，不铺满整列
+      pool.dataset.cols = "0";
+      pool.style.gridTemplateColumns = `minmax(0, ${Math.round(Math.min(250, avail))}px)`;
+      return;
+    }
+    const maxCols = Math.max(1, Math.floor((avail + gap) / (minCard + gap)));
+    const rows = Math.ceil(n / maxCols);
+    const cols = Math.max(1, Math.min(n, Math.ceil(n / rows)));
+    pool.dataset.cols = String(cols);
+    pool.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  });
+}
+
+function layoutUpResizer() {
+  const stage = $("#stage");
+  if (!stage) return;
+  let layer = $("#upHandles");
+  if (!layer) {
+    layer = el("div", "up-handles");
+    layer.id = "upHandles";
+    stage.appendChild(layer);
+  }
+  const b = upColBounds();
+  const ok = !!b && b.maxW - b.minW >= 12;
+  const sr = stage.getBoundingClientRect();
+  PROTOCOLS.forEach((proto) => {
+    let h = layer.querySelector(`.up-resizer[data-proto="${proto}"]`);
+    if (!h) {
+      h = el("div", "up-resizer");
+      h.dataset.proto = proto;
+      h.title = "左右拖动：调整所有泳道上游卡片的右边缘（双击恢复默认）";
+      layer.appendChild(h);
+    }
+    const refs = laneRefs[proto];
+    const body = refs && refs.body;
+    const pool = body && body.querySelector(".pool-up");
+    if (!ok || !body || !pool) {
+      h.classList.remove("show");
+      return;
+    }
+    const br = body.getBoundingClientRect();
+    const pr = pool.getBoundingClientRect();
+    h.style.left = Math.round(pr.right - sr.left) + "px";
+    h.style.top = Math.round(br.top - sr.top) + "px";
+    h.style.height = Math.max(0, Math.round(br.height)) + "px";
+    h.classList.add("show");
+  });
+}
+
+// 上游卡片第三排：KEY 起点统一对齐到「所有卡片最宽的 host（网址/IP）+ 4 个字符」
+const _kvMeasure = (() => {
+  let ctx = null;
+  let cachedFont = "";
+  return (text, font) => {
+    if (!ctx) ctx = document.createElement("canvas").getContext("2d");
+    if (font !== cachedFont) {
+      ctx.font = font;
+      cachedFont = font;
+    }
+    return ctx.measureText(text || "").width;
+  };
+})();
+
+function layoutUpKv() {
+  const root = document.documentElement;
+  const hosts = document.querySelectorAll("#lanes .pool-up .up-kv .cs-host");
+  if (!hosts.length) {
+    root.style.removeProperty("--up-kv-col");
+    return;
+  }
+  let maxHost = 0;
+  let font = "10.5px Consolas, monospace";
+  let minAvail = Infinity;
+  hosts.forEach((h) => {
+    const cs = getComputedStyle(h);
+    font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    maxHost = Math.max(maxHost, _kvMeasure(h.textContent || "", font));
+    const kv = h.closest(".up-kv");
+    if (kv && kv.clientWidth > 0) minAvail = Math.min(minAvail, kv.clientWidth);
+  });
+  const gap4 = _kvMeasure("0000", font);
+  if (!isFinite(minAvail)) minAvail = maxHost + gap4 + 96;
+  // 右侧至少给 KEY + 按钮留够空间；卡片过窄时允许最宽 host 换行
+  const maxCol = Math.max(gap4 + 24, minAvail - 90);
+  const col = Math.max(gap4, Math.min(maxHost + gap4, maxCol));
+  root.style.setProperty("--up-kv-col", col.toFixed(2) + "px");
+}
+
+// 闸室/机壳横向定位：在「上游节点原点（卡片右缘）」与「下游节点原点（卡片左缘）」之间居中，
+// 而不是在整个屏幕正中——左侧上游常为多列卡片，居中于屏幕会让左侧拥挤、右侧空荡。
+let chamberShift = 0;
+function layoutChamberShift() {
+  const stack = document.querySelector("#lanes .lanes-stack");
+  if (!stack) return;
+  let maxUpRight = -Infinity;
+  let minDownLeft = Infinity;
+  let minMetaLeft = Infinity;
+  let maxMainRight = -Infinity;
+  let count = 0;
+  let firstBody = null;
+  let firstSlot = null;
+  let firstLane = null;
+  document.querySelectorAll("#lanes .lane").forEach((lane) => {
+    const body = lane.querySelector(".lane-body");
+    if (body) {
+      if (!firstBody) { firstBody = body; firstLane = lane; firstSlot = lane.querySelector(".chamber-slot"); }
+      count++;
+    }
+    lane.querySelectorAll(".pool-up .card").forEach((c) => {
+      const r = c.getBoundingClientRect();
+      if (r.width > 0) maxUpRight = Math.max(maxUpRight, r.right);
+    });
+    lane.querySelectorAll(".pool-down .card").forEach((c) => {
+      const r = c.getBoundingClientRect();
+      if (r.width > 0) minDownLeft = Math.min(minDownLeft, r.left);
+    });
+    const meta = lane.querySelector(".lane-meta");
+    if (meta) {
+      const r = meta.getBoundingClientRect();
+      if (r.width > 0) minMetaLeft = Math.min(minMetaLeft, r.left);
+    }
+    const main = lane.querySelector(".lane-head-main");
+    if (main) {
+      const r = main.getBoundingClientRect();
+      if (r.width > 0) maxMainRight = Math.max(maxMainRight, r.right);
+    }
+  });
+  if (!count || !firstBody || !firstSlot || !isFinite(maxUpRight) || !isFinite(minDownLeft)) {
+    chamberShift = 0;
+    stack.style.setProperty("--chamber-shift", "0px");
+    stack.style.removeProperty("--chamber-base");
+    return;
+  }
+  // 未平移时槽位中心的屏幕坐标（offsetLeft 不受 transform 影响；--up-w 非对称时也不偏）
+  const br = firstBody.getBoundingClientRect();
+  const baseCenter = br.left + firstSlot.offsetLeft + firstSlot.offsetWidth / 2;
+  const laneBase = firstLane ? firstLane.getBoundingClientRect() : br;
+  stack.style.setProperty("--chamber-base", (baseCenter - laneBase.left - (firstLane ? firstLane.clientLeft : 0)).toFixed(1) + "px");
+  const half = (firstSlot.offsetWidth || 140) / 2;
+  const rootCS = getComputedStyle(document.documentElement);
+  let contact = parseFloat(rootCS.getPropertyValue("--contact-w"));
+  if (!isFinite(contact) || contact <= 0) contact = 48;
+  const minGap = Math.max(24, contact);
+  // 目标：机壳左右到两侧卡片原点的净距相等
+  let shift = (maxUpRight + minDownLeft) / 2 - baseCenter;
+  // 约束：不压住两侧卡片（保留接触走线区）、不压住头部左右内容
+  let lower = maxUpRight + minGap + half - baseCenter;
+  let upper = minDownLeft - minGap - half - baseCenter;
+  if (isFinite(maxMainRight)) lower = Math.max(lower, maxMainRight + 8 + half - baseCenter);
+  if (isFinite(minMetaLeft)) upper = Math.min(upper, minMetaLeft - 8 - half - baseCenter);
+  if (lower <= upper) {
+    shift = Math.max(lower, Math.min(upper, shift));
+  } else {
+    // 空间不足时优先保持两侧卡片不重叠（居中放不下取可用的中间点）
+    shift = (lower + upper) / 2;
+  }
+  shift = Math.round(shift * 2) / 2;
+  if (Math.abs(shift) < 0.5) shift = 0;
+  chamberShift = shift;
+  stack.style.setProperty("--chamber-shift", shift + "px");
+}
+
+// 联系线标签避让用：采集舞台上除 SVG 层以外的所有可见文字矩形（舞台坐标系）
+function collectStageTextRects(stage, sb, viewW, viewH) {
+  const rects = [];
+  const walker = document.createTreeWalker(stage, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      const p = node.parentElement;
+      if (!p || p.closest("svg, #wireTip, #upHandles, #drawer")) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const range = document.createRange();
+  let n;
+  while ((n = walker.nextNode())) {
+    range.selectNodeContents(n);
+    const list = range.getClientRects();
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      if (r.width < 0.5 || r.height < 0.5) continue;
+      const l = r.left - sb.left;
+      const t = r.top - sb.top;
+      const rr = r.right - sb.left;
+      const b = r.bottom - sb.top;
+      if (rr < 0 || l > viewW || b < 0 || t > viewH) continue;
+      rects.push({ l, r: rr, t, b });
+    }
+  }
+  return rects;
+}
+
+function layoutWires() {
+  const stage = $("#stage");
+  const sb = stage.getBoundingClientRect();
+  const wires = $("#wires");
+  const overlay = $("#overlay");
+  const viewW = stage.clientWidth;
+  const viewH = stage.clientHeight;
+  wires.setAttribute("viewBox", `0 0 ${viewW} ${viewH}`);
+  overlay.setAttribute("viewBox", `0 0 ${viewW} ${viewH}`);
+  layoutUpGrids();
+  syncUpCol();
+  layoutUpKv();
+  layoutChamberShift();
+  layoutChassis();
+
+  const edges = [];
+  const contactUp = new Map();   // group_key -> [{x,y}]
+  const contactDown = new Map(); // key id -> [{x,y}]
+
+  PROTOCOLS.forEach((proto) => {
+    const refs = laneRefs[proto];
+    if (!refs) return;
+    const enabled = isEnabled(proto);
+    const chamber = refs.chamber;
+    const cr = relRect(chamber, sb);
+    const locks = laneLocks(proto);
+    const ups = upstreamsOf(proto);
+    const keys = keysOf(proto);
+
+    // 上游卡片相对舞台的矩形（用于判断连线上是否有其它列卡片挡路）
+    const upRects = ups
+      .map((u) => {
+        const card = cardRefs.get("up:" + u.id);
+        return card ? { u, r: relRect(card, sb) } : null;
+      })
+      .filter(Boolean);
+
+    // 上游腿：卡片端口 -> 闸室左缘；宽屏多列时若同行右侧列有卡片（含＋凭据卡）挡路，
+    // 从列间缝隙拐到行间走线道（半层）绕行，避免线穿过卡片。
+    const tileRects = upRects.map((o) => o.r);
+    const addTile = refs.body.querySelector(".pool-up .card.add");
+    if (addTile) tileRects.push(relRect(addTile, sb));
+    upRects.forEach(({ u, r }) => {
+      const x1 = r.right - 1;
+      const y1 = r.cy;
+      const x2 = cr.left;
+      const y2 = Math.max(cr.top + 14, Math.min(cr.bottom - 14, r.cy));
+      const blockers = tileRects.filter(
+        (o) => o.left > r.right + 1 && o.left < cr.left && y1 > o.top + 2 && y1 < o.bottom - 2
+      );
+      let d;
+      if (blockers.length) {
+        const next = blockers.reduce((a, b) => (a.left <= b.left ? a : b));
+        const rowBottom = blockers.reduce((m, o) => Math.max(m, o.bottom), r.bottom);
+        const xm = (r.right + next.left) / 2;
+        const yc = rowBottom + 7; // 行间走线道中线（row-gap 14/20 内）
+        const xr = cr.left - 6;   // 贴闸室左侧的窄通道（列间留白内）
+        d = polyPath([[x1, y1], [xm, y1], [xm, yc], [xr, yc], [xr, y2], [x2, y2]], 5);
+      } else {
+        const dx = Math.max(18, (x2 - x1) * 0.5);
+        d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      }
+      const e = {
+        id: `up:${proto}:${u.id}`,
+        kind: "up",
+        protocol: proto,
+        owner: u.id,
+        color: upWireColor(u),
+        health: u.enabled ? u.health : "off",
+        locked: locks.forced === u.id,
+        excluded: locks.excluded.includes(u.id),
+        active: activeUp(proto) === u.id && u.enabled,
+        dim: !!locks.forced && locks.forced !== u.id,
+        enabled,
+        bad: flow.badEdges.has(`up:${proto}:${u.id}`),
+        d,
+        x1, y1, x2, y2,
+      };
+      edges.push(e);
+      const gk = groupKeyOf(u);
+      if (gk) {
+        if (!contactUp.has(gk)) contactUp.set(gk, []);
+        // 同源联系线支线：若本卡左侧同行有其它卡片挡路，改走行上沿缝隙再落到卡片左缘
+        const blocked = upRects.some(
+          (o) => o.u.id !== u.id && o.r.left < r.left - 2 && o.r.right > 20 && r.cy > o.r.top + 2 && r.cy < o.r.bottom - 2
+        );
+        contactUp.get(gk).push({ x: r.left - 2, y: r.cy, top: r.top, blocked, proto, name: u.name });
+      }
+    });
+
+    // 下游腿：闸室右缘 -> Key 卡片端口
+    keys.forEach((k) => {
+      const card = cardRefs.get("down:" + proto + ":" + k.id);
+      if (!card) return;
+      const r = relRect(card, sb);
+      const x1 = cr.right;
+      const y1 = Math.max(cr.top + 14, Math.min(cr.bottom - 14, r.cy));
+      const x2 = r.left;
+      const y2 = r.cy;
+      const dx = Math.max(18, (x2 - x1) * 0.5);
+      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      edges.push({
+        id: `down:${proto}:${k.id}`,
+        kind: "down",
+        protocol: proto,
+        owner: k.id,
+        color: keyWireColor(k, proto),
+        health: null,
+        locked: false,
+        excluded: false,
+        active: activeKey(proto) === k.id,
+        dim: false,
+        enabled,
+        bad: false,
+        d,
+        x1, y1, x2, y2,
+      });
+      if (!contactDown.has(k.id)) contactDown.set(k.id, []);
+      contactDown.get(k.id).push({ x: r.right + 2, y: r.cy, proto, label: k.label });
+    });
+  });
+
+  // 基础连线：复用元素，只改 d/class
+  const alive = new Set();
+  const baseGroup = wires.querySelector("g.base-layer") || (() => {
+    const g = svgEl("g", "base-layer");
+    wires.insertBefore(g, wires.firstChild);
+    return g;
+  })();
+  edges.forEach((e) => {
+    alive.add(e.id);
+    let rec = edgeMap.get(e.id);
+    if (!rec) {
+      const p = svgEl("path", "wire");
+      p.style.setProperty("--pc", e.color || PCOLOR[e.protocol]);
+      p.dataset.edge = e.id;
+      p.addEventListener("mouseenter", (ev) => {
+        showWireTip(rec, ev);
+        setHoverForEdge(rec);
+      });
+      p.addEventListener("mousemove", moveWireTip);
+      p.addEventListener("mouseleave", () => {
+        hideWireTip();
+        setHoverHL(null);
+      });
+      p.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        hideWireTip();
+        if (rec.kind === "up") selectObject("upstream", rec.owner);
+        else selectObject("key", rec.owner);
+      });
+      baseGroup.appendChild(p);
+      rec = { ...e, path: p };
+      edgeMap.set(e.id, rec);
+    } else {
+      Object.assign(rec, e);
+    }
+    rec.path.setAttribute("d", e.d);
+    rec.path.style.setProperty("--pc", rec.color || PCOLOR[rec.protocol]);
+    rec.path.setAttribute("class", wireClass(rec));
+  });
+  for (const [id, rec] of edgeMap) {
+    if (!alive.has(id)) {
+      rec.path.remove();
+      edgeMap.delete(id);
+    }
+  }
+
+  // 同源同秘钥 / 同秘钥联系线（分色虚线，只在同组多口时出现；不承载流量）
+  let cl = overlay.querySelector("g.contact-layer");
+  if (!cl) {
+    cl = svgEl("g", "contact-layer");
+    overlay.appendChild(cl);
+  }
+  cl.innerHTML = "";
+  // 背景文字对象（协议名、Key 计数、卡片文字等）：联系线标签须一并避让（首次绘制时惰性采集）
+  let textObstacles = null;
+  const drawBracket = (points, x, side, label, color, groupId) => {
+    if (points.length < 2) return;
+    // 主竖线只在各支线的真实接入点之间走：被挡路的支线从行上沿 yT 拐出，
+    // 若仍把 p.y 算进范围，竖线会多出半截悬空尾巴（不接任何卡片）
+    const attachY = (p) => (side === "left" && p.blocked ? p.top - 7 : p.y);
+    const ys = points.map(attachY);
+    const yMin = Math.min(...ys);
+    const yMax = Math.max(...ys);
+    const p1 = svgEl("path", "link-contact");
+    p1.style.stroke = color;
+    if (side === "left") p1.dataset.gk = groupId;
+    else p1.dataset.key = groupId;
+    let d = `M ${x} ${yMin} L ${x} ${yMax}`;
+    points.forEach((p) => {
+      if (side === "left" && p.blocked) {
+        const yT = p.top - 7;   // 该行上沿的行间缝隙
+        const xg = p.x - 8;     // 卡片左缘外的列间缝隙
+        d += ` M ${x} ${yT} L ${xg} ${yT} L ${xg} ${p.y} L ${p.x} ${p.y}`;
+      } else {
+        d += ` M ${x} ${p.y} L ${p.x} ${p.y}`;
+      }
+    });
+    p1.setAttribute("d", d);
+    p1.addEventListener("mouseenter", () => {
+      if (side === "left") setHoverHL({ kind: "up", gk: groupId });
+      else setHoverHL({ kind: "key", id: groupId });
+    });
+    p1.addEventListener("mouseleave", () => setHoverHL(null));
+    cl.appendChild(p1);
+
+    const t = svgEl("text", "link-label");
+    t.setAttribute("x", x);
+    t.setAttribute("y", ((yMin + yMax) / 2).toFixed(2));
+    t.setAttribute("text-anchor", "middle");
+    t.setAttribute("dominant-baseline", "central");
+    t.style.fill = color;
+    if (side === "left") t.dataset.gk = groupId;
+    else t.dataset.key = groupId;
+    t.textContent = label;
+    cl.appendChild(t);
+    // 标签中线与走线同 x；纵向放在分支 / 转折节点之间的空档，同时避开背景文字对象
+    let lh = label.length * 10;
+    let lw = 12;
+    try {
+      const bb = t.getBBox();
+      if (bb && bb.height > 0) lh = bb.height;
+      if (bb && bb.width > 0) lw = bb.width;
+    } catch (_) {}
+    const nodeSet = [yMin, yMax];
+    points.forEach((p) => {
+      nodeSet.push(attachY(p));
+    });
+    const nodes = Array.from(new Set(nodeSet.map((v) => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+    // 所有禁止标签中心落入的区间：节点（分支/转折点）与背后文字矩形，各留 3px 余量
+    const lo = yMin + lh / 2 + 2;
+    const hi = yMax - lh / 2 - 2;
+    const forbid = [];
+    const addForbid = (a, b) => {
+      a = Math.max(a, lo);
+      b = Math.min(b, hi);
+      if (b > a) forbid.push([a, b]);
+    };
+    nodes.forEach((n) => addForbid(n - lh / 2 - 3, n + lh / 2 + 3));
+    if (!textObstacles) textObstacles = collectStageTextRects(stage, sb, viewW, viewH);
+    const bandL = x - lw / 2 - 3;
+    const bandR = x + lw / 2 + 3;
+    textObstacles.forEach((r) => {
+      if (r.r < bandL || r.l > bandR) return;
+      addForbid(r.t - 3 - lh / 2, r.b + 3 + lh / 2);
+    });
+    forbid.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    forbid.forEach(([a, b]) => {
+      const last = merged[merged.length - 1];
+      if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+      else merged.push([a, b]);
+    });
+    const free = [];
+    if (lo <= hi) {
+      let cur = lo;
+      merged.forEach(([a, b]) => {
+        if (a > cur) free.push([cur, a]);
+        cur = Math.max(cur, b);
+      });
+      if (cur < hi) free.push([cur, hi]);
+    }
+    let yC;
+    if (free.length) {
+      const mid = (yMin + yMax) / 2;
+      const pick = free.reduce((best, seg) => {
+        const len = seg[1] - seg[0];
+        const bLen = best[1] - best[0];
+        if (len > bLen + 0.5) return seg;
+        if (Math.abs(len - bLen) <= 0.5) {
+          const d = Math.abs((seg[0] + seg[1]) / 2 - mid);
+          const bd = Math.abs((best[0] + best[1]) / 2 - mid);
+          return d < bd ? seg : best;
+        }
+        return best;
+      });
+      yC = (pick[0] + pick[1]) / 2;
+    } else {
+      // 空间不足：退到整段中点并夹在连线范围内
+      yC = Math.max(yMin + lh / 2, Math.min(yMax - lh / 2, (yMin + yMax) / 2));
+    }
+    t.setAttribute("y", yC.toFixed(2));
+  };
+  // 同源/同 key 联系线：走两侧预留的走线区，并按组错开 x 避免多条纵线重叠
+  const leftGroups = [];
+  contactUp.forEach((pts, gk) => {
+    if (pts.length >= 2) leftGroups.push({ gk, pts });
+  });
+  const rightGroups = [];
+  contactDown.forEach((pts, id) => {
+    if (pts.length >= 2) rightGroups.push({ id, pts });
+  });
+  const railBase = 24;
+  const railSpan = 36;
+  leftGroups.forEach(({ gk, pts }, i) => {
+    const step = leftGroups.length > 1 ? Math.min(12, railSpan / (leftGroups.length - 1)) : 0;
+    const color = wireColorMap.get("g:" + gk) || "#94a3b8";
+    drawBracket(pts, railBase + i * step, "left", "同源同秘钥", color, gk);
+  });
+  rightGroups.forEach(({ id, pts }, i) => {
+    const step = rightGroups.length > 1 ? Math.min(12, railSpan / (rightGroups.length - 1)) : 0;
+    const color = wireColorMap.get("k:" + id) || "#94a3b8";
+    drawBracket(pts, viewW - railBase - i * step, "right", "同秘钥", color, id);
+  });
+
+  // 保证流层在基础线之上
+  ensureFlowLayers();
+  flow.syncStreamsFromLast();
+  layoutUpResizer();
+  if (hoverHL) renderHoverHL();
+}
+
+// ---------- 悬停联动高亮 ----------
+
+function setHoverForEdge(e) {
+  if (!e) return;
+  if (e.kind === "up") {
+    const u = (STATE.upstreams || []).find((x) => x.id === e.owner);
+    if (u) setHoverHL({ kind: "up", gk: groupKeyOf(u) });
+  } else {
+    setHoverHL({ kind: "key", id: e.owner });
+  }
+}
+
+function setHoverHL(ctx) {
+  const sig = ctx ? `${ctx.kind}:${ctx.gk || ctx.id || ctx.proto || ""}` : "";
+  if ((hoverHL && hoverHL.sig === sig) || (!hoverHL && !ctx)) return;
+  hoverHL = ctx ? { ...ctx, sig } : null;
+  if (hoverRaf) return;
+  hoverRaf = requestAnimationFrame(() => {
+    hoverRaf = 0;
+    renderHoverHL();
+  });
+}
+
+function renderHoverHL() {
+  const stage = $("#stage");
+  if (!stage) return;
+  stage.querySelectorAll(".hl").forEach((n) => n.classList.remove("hl"));
+  if (!hoverHL) {
+    stage.classList.remove("hl-on");
+    return;
+  }
+  const edgeIds = new Set();
+  const cards = new Set();
+  const chambers = new Set();
+  const gks = new Set();
+  const keys = new Set();
+  if (hoverHL.kind === "up") {
+    gks.add(hoverHL.gk);
+    (STATE.upstreams || []).forEach((u) => {
+      if (groupKeyOf(u) !== hoverHL.gk) return;
+      edgeIds.add(`up:${u.protocol}:${u.id}`);
+      const c = cardRefs.get("up:" + u.id);
+      if (c) cards.add(c);
+      const ch = laneRefs[u.protocol] && laneRefs[u.protocol].chamber;
+      if (ch) chambers.add(ch);
+    });
+  } else if (hoverHL.kind === "key") {
+    keys.add(hoverHL.id);
+    PROTOCOLS.forEach((proto) => {
+      const eid = `down:${proto}:${hoverHL.id}`;
+      if (edgeMap.has(eid)) {
+        edgeIds.add(eid);
+        const lr = laneRefs[proto];
+        if (lr && lr.chamber) chambers.add(lr.chamber);
+      }
+      const c = cardRefs.get(`down:${proto}:${hoverHL.id}`);
+      if (c) cards.add(c);
+    });
+  } else if (hoverHL.kind === "proto") {
+    edgeMap.forEach((e, id) => {
+      if (e.protocol === hoverHL.proto) edgeIds.add(id);
+    });
+    const lr = laneRefs[hoverHL.proto];
+    if (lr) {
+      if (lr.chamber) chambers.add(lr.chamber);
+      if (lr.lane) lr.lane.querySelectorAll(".card:not(.add)").forEach((c) => cards.add(c));
+    }
+  }
+  const wires = $("#wires");
+  if (wires) {
+    wires.querySelectorAll(".wire, .stream-core, .stream-halo, .dot-req, .dot-ret").forEach((n) => {
+      if (edgeIds.has(n.dataset.edge)) n.classList.add("hl");
+    });
+  }
+  cards.forEach((n) => n && n.isConnected && n.classList.add("hl"));
+  chambers.forEach((n) => n && n.isConnected && n.classList.add("hl"));
+  const ov = $("#overlay");
+  if (ov) {
+    ov.querySelectorAll(".link-contact, .link-label").forEach((n) => {
+      if ((gks.size && gks.has(n.dataset.gk)) || (keys.size && keys.has(n.dataset.key))) n.classList.add("hl");
+    });
+  }
+  stage.classList.add("hl-on");
+}
+
+function wireClass(e) {
+  let c = "wire";
+  if (!e.enabled) return c + " off";
+  if (e.kind === "up") {
+    if (e.bad || e.health === "down" || e.health === "off") c += " bad";
+    else if (e.health === "degraded") c += " degraded";
+    if (e.excluded && !e.locked) c += " excluded";
+    if (e.locked) c += " locked";
+    if (e.dim && !e.locked) c += " dim";
+    if (e.active) c += " active";
+  } else {
+    if (e.active) c += " active";
+  }
+  return c;
+}
+
+// ---------- 草稿与选择 ----------
+
+function buildDraft() {
   if (!selected) {
     draft = null;
     return;
   }
   if (selected.kind === "upstream") {
-    const u = STATE.upstreams.find((x) => x.id === selected.id);
-    if (!u) return;
+    if (draft && draft.kind === "upstream" && draft.isNew && draft.id === selected.id) return;
+    const u = (STATE.upstreams || []).find((x) => x.id === selected.id);
+    if (!u) {
+      draft = null;
+      return;
+    }
     draft = {
       kind: "upstream",
       id: u.id,
@@ -351,20 +2003,34 @@ function rebuildDraft() {
         base_url: u.base_url,
         api_key: "",
         model: u.model || "",
+        protocols: credentialProtocols(u),
       },
       models: u.models || [],
       dirty: false,
     };
   } else if (selected.kind === "key") {
-    const k = STATE.keys.find((x) => x.id === selected.id);
-    draft = { kind: "key", id: selected.id, fields: { label: k ? k.label : "" }, dirty: false };
-  } else if (selected.kind === "gw") {
-    const s = STATE.settings;
+    if (draft && draft.kind === "key" && (draft.isNew || draft.id === selected.id)) {
+      if (draft.isNew || draft.dirty) return;
+    }
+    const k = (STATE.keys || []).find((x) => x.id === selected.id);
+    if (!k) {
+      draft = null;
+      return;
+    }
     draft = {
-      kind: "gw",
-      id: "gw",
+      kind: "key",
+      id: k.id,
+      fields: { label: k.label },
+      protocols: (k.allowed_protocols || PROTOCOLS).slice(),
+      dirty: false,
+    };
+  } else if (selected.kind === "global") {
+    if (draft && draft.kind === "global" && draft.dirty) return;
+    const s = STATE.settings || {};
+    draft = {
+      kind: "global",
+      id: "global",
       fields: {
-        protocol: s.protocol,
         listen_host: s.listen_host,
         listen_port: s.listen_port,
         max_switches_per_request: s.max_switches_per_request,
@@ -379,79 +2045,81 @@ function rebuildDraft() {
   }
 }
 
+function markDirty() {
+  if (draft) {
+    draft.dirty = true;
+    $$("[data-dirty-mark]").forEach((b) => b.classList.add("dirty"));
+  }
+}
 function setField(name, value) {
   if (!draft) return;
   draft.fields[name] = value;
-  draft.dirty = true;
-  syncField(name, value);
-  refreshDirtyMarks();
-}
-
-// 未保存标记：给带 data-dirty-mark 的按钮加一个橙色星号
-function refreshDirtyMarks() {
-  const dirty = !!(draft && draft.dirty);
-  $$("[data-dirty-mark]").forEach((b) => b.classList.toggle("dirty", dirty));
-}
-
-function syncField(name, value) {
-  $$(`[data-field="${name}"]`).forEach((i) => {
-    if (i === document.activeElement) return;
-    if (i.classList.contains("seg-btn")) {
-      i.classList.toggle("on", i.dataset.value === value);
-      return;
+  markDirty();
+  // Provider 留空时随 Base URL 自动填域名+端口；若用户手填过则不再覆盖
+  if (name === "base_url" && draft.kind === "upstream") {
+    const host = hostOfUrl(value);
+    if (!host) return;
+    const cur = String(draft.fields.provider || "").trim();
+    if (!cur || cur === draft.autoProvider) {
+      draft.fields.provider = host;
+      draft.autoProvider = host;
+      const inp = $("#dockBody input[data-field='provider']");
+      if (inp) inp.value = host;
     }
-    if (i.classList.contains("picker-btn")) {
-      i.dataset.value = value;
-      i.classList.remove("pi-loopback", "pi-all", "pi-specific", "pi-custom");
-      i.classList.add(hostClass(value));
-      i.textContent = hostLabel(value);
-      const inp = i.parentNode.querySelector("input.picker-input");
-      if (inp) inp.style.display = knownHost(value) ? "none" : "";
-      return;
-    }
-    if (i.type === "checkbox") i.checked = !!value;
-    else i.value = value;
-  });
+  }
 }
-
-function syncRule(name, value) {
+function hostOfUrl(v) {
+  let s = String(v || "").trim();
+  if (!s) return "";
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = "https://" + s;
+  try {
+    return new URL(s).host || "";
+  } catch (e) {
+    return "";
+  }
+}
+function setRule(name, value) {
   if (!draft) return;
   draft.rules[name] = value;
-  draft.dirty = true;
-  $$(`[data-rule="${name}"]`).forEach((i) => {
-    if (i !== document.activeElement) i.checked = !!value;
-  });
-  refreshDirtyMarks();
+  markDirty();
 }
-
-// ---------- 脏数据拦截 ----------
 
 function askSaveCancel() {
   return new Promise((resolve) => {
-    const bar = el("div", "dirty-bar");
+    const bar = $("#dirtyBar");
+    bar.innerHTML = "";
+    bar.classList.remove("hidden");
     bar.appendChild(el("span", null, "当前对象有未保存的修改"));
     const save = el("button", "btn primary", "保存并继续");
     save.onclick = async () => {
-      bar.remove();
+      bar.classList.add("hidden");
       resolve(await saveDraft());
     };
     const cancel = el("button", "btn", "取消");
     cancel.onclick = () => {
-      bar.remove();
-      rebuildDraft();
-      renderPanels();
+      bar.classList.add("hidden");
+      const wasNew = !!(draft && draft.isNew);
+      if (draft) draft.dirty = false;
+      if (wasNew) {
+        selected = null;
+        draft = null;
+      } else {
+        draft = null;
+        buildDraft();
+      }
+      renderLanes();
+      renderDrawer();
       resolve(false);
     };
     const discard = el("button", "btn ghost", "放弃并切换");
     discard.onclick = () => {
-      bar.remove();
-      rebuildDraft();
+      bar.classList.add("hidden");
+      if (draft) draft.dirty = false;
       resolve(true);
     };
     bar.appendChild(save);
     bar.appendChild(cancel);
     bar.appendChild(discard);
-    $("#stage").appendChild(bar);
   });
 }
 
@@ -461,682 +2129,360 @@ async function guard() {
 }
 
 async function selectObject(kind, id) {
-  if (selected && selected.kind === kind && selected.id === id) return;
+  if (selected && selected.kind === kind && selected.id === id) {
+    openDrawer();
+    return;
+  }
   if (!(await guard())) return;
   selected = { kind, id };
-  rebuildDraft();
-  renderTopology();
-  renderPanels();
-  if (kind === "gw") focusGwConsole();
-  // 下游 Key 的编辑面板在右侧抽屉里，点了就把抽屉拉出来
-  if (kind === "key" && $("#drawer").classList.contains("hidden")) openDrawer();
-}
-
-// 放弃当前草稿，恢复到已保存的值
-function cancelDraft() {
-  rebuildDraft();
-  renderTopology();
-  renderPanels();
+  draft = null;
+  buildDraft();
+  if (draft && draft.isNew) {
+    // 新建上游草稿由 newUpstream 填好，不经过这里
+  }
+  renderLanes();
+  renderDrawer();
+  openDrawer();
 }
 
 async function deselect() {
   if (!(await guard())) return;
   selected = null;
   draft = null;
-  renderTopology();
-  renderPanels();
+  renderLanes();
+  renderDrawer();
 }
 
-// ---------- 拓扑 ----------
+// ---------- 动作 ----------
 
-function layout() {
-  const stage = $("#stage");
-  const sw = stage.clientWidth;
-  const h = stage.clientHeight;
-  const ups = STATE.upstreams;
-  const keys = STATE.keys;
-  const slotCount = Math.max(2, ups.length);
-
-  // 网关控制台打开时，给它留出位置，拓扑在剩余区域里居中，避免遮挡
-  const drawerOpen = !$("#drawer").classList.contains("hidden");
-  const gwOpen = !!(draft && draft.kind === "gw");
-  // 控制台只在画布上出现（抽屉关闭时），此时它占左侧，画布整体右移
-  const compact = sw < 760;
-  const off = gwOpen && !drawerOpen && !compact ? 344 : 0;
-  const w = sw - off;
-
-  const spread = (n, width) => {
-    if (!n) return [];
-    const step = Math.max(150, Math.min(200, (width - 40) / n));
-    const span = Math.min(width - 30, step * n);
-    return Array.from({ length: n }, (_, i) => off + (width - span) / 2 + step * i + step / 2);
-  };
-
-  const upX = spread(slotCount + 1, w);
-  // 下游只有一个 Key 时居中放置，多个时才平铺
-  let keyX;
-  if (keys.length === 0) keyX = [off + w / 2];
-  else if (keys.length === 1) keyX = [off + w / 2, Math.min(off + w / 2 + 190, off + w - 90)];
-  else keyX = spread(keys.length + 1, w);
-  // 三行（上游 / 网关 / 下游）的高度要跟着画布走：
-  // 画布被分隔条压矮时收紧行距，否则下面的行会溢出画布、
-  // 画到日志面板上面去。
-  const tight = h < 430;
-  // 上游这一行往下留点空间：左上角要放"路由模式"按钮和"上游"区标签，
-  // 贴着画布顶边会压到第一个通道框。
-  const topY = tight ? 58 : 88;
-  // 节点是按中心定位的（transform: translate(-50%,-50%)），
-  // 下游节点高约 84px，中心留 48px 刚好贴着画布底边不越界。
-  const botY = h - (tight ? 48 : 76);
-  // 网关夹在两行之间（原来用 h/2，画布一矮就压到上游行上）
-  const gw = { x: off + w / 2, y: (topY + botY) / 2 };
-  return { w, h, ups, keys, slotCount, upX, keyX, gw, topY, botY, tight, addX: upX[slotCount] };
-}
-
-function healthClass(u) {
-  if (u.health === "down") return "bad";
-  if (u.health === "degraded") return "warn";
-  return "";
-}
-
-function healthText(u) {
-  if (u.health === "down") return "不可用";
-  if (u.health === "degraded") return "降级";
-  return "健康";
-}
-
-// ---------- 拓扑（增量渲染） ----------
-// 关键约束：节点元素按 key 复用，只有内容真的变了才重建。
-// 之前每 2 秒轮询都把 #nodes 全量清空重建，导致
-//   1) 元素抓取（DevTools 拾取器 / 自动化点击）拿到正在被销毁的壳，表现为「空白框」
-//   2) 界面每 2 秒闪一次
-const SVG_NS = "http://www.w3.org/2000/svg";
-const nodeEls = new Map(); // key -> 元素
-let wirePool = []; // 连线 path 池
-let wireEdges = []; // 当前这一帧的连线（含 id / 健康态 / 对应的 path 元素）
-
-function renderWires(svg, edges) {
-  while (wirePool.length < edges.length) {
-    wirePool.push(document.createElementNS(SVG_NS, "path"));
+async function toggleLane(proto) {
+  const cur = enabledProtocols();
+  const next = cur.includes(proto) ? cur.filter((p) => p !== proto) : cur.concat([proto]);
+  if (!next.length) {
+    toast("至少保留一个启用的协议泳道", "warn");
+    return;
   }
-  edges.forEach((e, i) => {
-    const p = wirePool[i];
-    const dy = (e.y2 - e.y1) * 0.55;
-    p.setAttribute(
-      "d",
-      `M ${e.x1} ${e.y1} C ${e.x1} ${e.y1 + dy}, ${e.x2} ${e.y2 - dy}, ${e.x2} ${e.y2}`
-    );
-    // 颜色只表达健康态，"当前活跃"用线宽强调，
-    // 免得把降级通道画成一条健康的蓝线。
-    const cls = wireClass(e);
-    if (p.getAttribute("class") !== cls) p.setAttribute("class", cls);
-    svg.appendChild(p); // 已存在的子节点只是移动，不重建
-  });
-  for (let i = edges.length; i < wirePool.length; i++) wirePool[i].remove();
-  wireEdges = edges.map((e, i) => ({ ...e, path: wirePool[i] }));
-  flowSystem.setPaths(wireEdges, svg);
-  flowSystem.refreshHeat();
-  // 拓扑可能在 /api/flow 首次成功之后才渲染；用最近一次快照补同步。
-  if (lastFlowMetrics) flowDriver.sync(lastFlowMetrics);
-}
-
-function applyActiveUpstream(nextId) {
-  if (nextId === activeUpstream) return;
-  const prev = activeUpstream;
-  activeUpstream = nextId;
-  for (const edge of wireEdges) {
-    if (edge.kind !== "up" || (edge.owner !== prev && edge.owner !== nextId)) continue;
-    const cls = wireClass(edge);
-    if (edge.path && edge.path.getAttribute("class") !== cls) {
-      edge.path.setAttribute("class", cls);
-    }
-  }
-}
-
-function wireClass(e) {
-  if (e.kind === "ghost") return "wire-flow wire-flow-ghost";
-  const h = e.health === "down" ? "down" : e.health === "degraded" ? "degraded" : "up";
-  let cls = "wire-flow wire-flow-" + h;
-  if (e.kind === "up") {
-    const forced = (STATE.settings || {}).forced_upstream_id || "";
-    if (forced && e.owner === forced) {
-      // 锁定通道：实线加粗，视觉上就是"确定走这条"
-      cls += " wire-flow-locked";
-    } else if (forced) {
-      // 别的通道淡下去，一眼看出当前钉住了谁
-      cls += " wire-flow-dim";
-    } else if (e.owner === activeUpstream) {
-      cls += " wire-flow-active";
-    }
-    // 锁定优先于排除：被锁定的那条即使也在排除名单里，仍按锁定样式走
-    if (upFlowKind(e.owner) === "residual") {
-      // 被排除的通道：灰蓝细虚线，静止不流动 —— "不在候选池里"
-      cls += " wire-flow-excluded";
-    }
-  }
-  return cls;
-}
-
-function buildUpstreamNode(u, i) {
-  const n = el("div", "node");
-  // 通道配色：顶条 + 标题颜色，和日志里的通道名同色，方便两边对认
-  const chColor = channelColor(i);
-  n.style.setProperty("--ch", chColor);
-  n.classList.add("ch-colored");
-  // 第一行：槽位标签 + 状态徽标；第二行：通道名。
-  // 以前这些都浮在框外，通道一多就压到通道名上。
-  const head = el("div", "n-head");
-  const slot = slotName(i);
-  // 通道名本身就是「通道 5」这类时，槽位标签是重复信息，不显示。
-  if (!((u.name || "").includes(slot)) && !/^通道\s+\d+$/.test(u.name || "")) {
-    head.appendChild(el("span", "slot-tag", slot));
-  }
-  const marks = el("div", "n-marks");
-  n.appendChild(el("div", "n-title", u.name));
-  n.appendChild(el("div", "n-sub", u.provider));
-  // 健康状态文字徽标：颜色之外再给一个字，
-  // 灰度截图、色弱、远距离盯着屏幕时才不至于把「断」看成「降」。
-  if (u.health === "down" || u.health === "degraded") {
-    const down = u.health === "down";
-    const chip = el("div", "n-status " + (down ? "down" : "degraded"), down ? "断" : "降");
-    chip.title = down
-      ? "不可用：探测或真实请求失败，已退出自动路由候选"
-      : "降级：最近有失败但仍可用，自动路由会优先绕开它";
-    marks.appendChild(chip);
-  }
-  if ((STATE.settings || {}).forced_upstream_id === u.id) {
-    const lock = el("div", "node-lock", "锁");
-    lock.title = "已手动锁定到这条通道";
-    marks.appendChild(lock);
-  }
-  if (isExcluded(u.id) && !isForced(u.id)) {
-    const ex = el("div", "node-excluded", "排");
-    ex.title = "已排除：不参与新的自动路由；已有的在途请求会跑完（排空流量）";
-    marks.appendChild(ex);
-  }
-  const missing = missingFields(u);
-  if (missing.length) {
-    const badge = el("div", "node-badge", "!");
-    badge.title = "信息未填完：" + missing.join("、");
-    marks.appendChild(badge);
-  }
-  const badUrl = baseUrlProblem(u);
-  if (badUrl) {
-    const badge = el("div", "node-badge warn", "!");
-    badge.title = badUrl;
-    marks.appendChild(badge);
-  }
-  if (marks.childElementCount) head.appendChild(marks);
-  if (head.childElementCount) n.insertBefore(head, n.firstChild);
-  n.onclick = (ev) => {
-    ev.stopPropagation();
-    selectObject("upstream", u.id);
-  };
-  return n;
-}
-
-// 上游还缺哪些必填项（has_key 只表示"填没填"，不回传明文）
-function missingFields(u) {
-  const miss = [];
-  if (!u.name || !u.name.trim()) miss.push("名称");
-  if (!u.base_url || !u.base_url.trim()) miss.push("Base URL");
-  if (u.has_key === false) miss.push("API Key");
-  return miss;
-}
-
-// Base URL 只填根地址：网关会在其后拼接协议路径（/v1/responses 等）。
-// 填了完整路径会导致路径重复，请求必然 404。
-function baseUrlProblem(u) {
-  const b = (u.base_url || "").trim();
-  if (!b) return "";
-  const path = b.replace(/^https?:\/\/[^/]+/, "");
-  if (!path || path === "/") return "";
-  return "Base URL 只填根地址（" + path + " 会被网关再拼一次协议路径）";
-}
-
-// 与后端 ha_gateway/urlnorm.py 保持一致：按协议归一化 Base URL
-const PROTOCOL_SUFFIXES = {
-  "openai-responses": ["/v1/responses", "/responses", "/v1/responses/compact"],
-  "openai-chat": ["/v1/chat/completions", "/chat/completions"],
-  anthropic: ["/v1/messages", "/messages", "/v1/messages/count_tokens", "/v1/messages/batches"],
-};
-
-function normalizeBaseUrl(raw, protocol) {
-  let s = (raw || "").trim();
-  if (!s) return { url: "", note: "" };
-  let note = "";
-  if (s.indexOf("://") < 0) {
-    const sch = defaultScheme(s.split("/")[0]);
-    s = sch + "://" + s;
-    note = "已补全 " + sch + "://";
-  }
-  const m = /^([a-z0-9+.-]+:\/\/[^/?#]+)([^?#]*)/i.exec(s);
-  if (!m) return { url: s, note };
-  const schemeHost = m[1];
-  let path = (m[2] || "").replace(/\/+$/, "");
-  const lower = path.toLowerCase();
-  const sufs = PROTOCOL_SUFFIXES[protocol] || [];
-  for (const suf of sufs) {
-    if (lower.endsWith(suf.toLowerCase())) {
-      path = path.slice(0, path.length - suf.length);
-      note = (note ? note + "，" : "") + "已去掉 " + suf;
-      break;
-    }
-  }
-  if (path && !note) {
-    for (const suf of ["/v1/responses", "/v1/chat/completions", "/v1/messages"]) {
-      if (lower.endsWith(suf)) {
-        path = path.slice(0, path.length - suf.length);
-        note = "已去掉 " + suf;
-        break;
-      }
-    }
-  }
-  return { url: (schemeHost + path).replace(/\/+$/, ""), note };
-}
-
-// 没写协议头时的默认：本机回环 http，公网域名 https（与后端 urlnorm.py 一致）
-function defaultScheme(host) {
-  let h = (host || "").trim().toLowerCase();
-  if (h.startsWith("[") && h.indexOf("]") > 0) h = h.slice(1, h.indexOf("]"));
-  h = h.split(":")[0];
-  if (!h) return "http";
-  if (["127.0.0.1", "localhost", "::1", "0.0.0.0"].indexOf(h) >= 0) return "http";
-  if (/\.(local|lan|home)$/.test(h)) return "http";
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.indexOf(":") >= 0) return "http"; // 裸 IP
-  return "https";
-}
-
-// Provider 缺省值：Base URL 的域名+端口
-function providerFromBaseUrl(baseUrl) {
-  const s = (baseUrl || "").trim();
-  if (!s) return "";
-  const m = /^[a-z0-9+.-]+:\/\/([^/?#]+)/i.exec(
-    s.indexOf("://") < 0 ? defaultScheme(s.split("/")[0]) + "://" + s : s
-  );
-  return m ? m[1] : "";
-}
-
-// Provider 留空时，随 Base URL 实时补成"域名+端口"（用户不用手填）
-function autoFillProvider(formEl, provBlock, draft) {
-  const baseInput = formEl.querySelector('input[data-field="base_url"]');
-  const provInput = provBlock.querySelector('input[data-field="provider"]');
-  if (!baseInput || !provInput) return;
-  const hint = el("div", "f-hint", "留空则自动取 Base URL 的域名+端口。");
-  provBlock.appendChild(hint);
-  const sync = () => {
-    const cur = (provInput.value || "").trim();
-    const auto = providerFromBaseUrl(baseInput.value);
-    if (cur && cur !== auto) {
-      provInput.dataset.manual = "1";
-      return;
-    }
-    provInput.value = auto;
-    if (draft) draft.fields.provider = auto;
-  };
-  baseInput.addEventListener("input", sync);
-  provInput.addEventListener("input", () => {
-    if (draft) draft.fields.provider = provInput.value;
-  });
-  sync();
-}
-
-function buildGhostSlot(tag) {
-  const n = el("div", "node ghost");
-  const head = el("div", "n-head");
-  head.appendChild(el("span", "slot-tag", tag));
-  n.appendChild(head);
-  n.appendChild(el("div", "n-title", "未配置"));
-  n.appendChild(el("div", "n-sub", "点击添加上游"));
-  n.onclick = (ev) => {
-    ev.stopPropagation();
-    newUpstream();
-  };
-  return n;
-}
-
-function buildAddUp() {
-  const n = el("div", "node ghost");
-  const head = el("div", "n-head");
-  head.appendChild(el("span", "slot-tag", "新增"));
-  n.appendChild(head);
-  n.appendChild(el("div", "n-title", "＋"));
-  n.appendChild(el("div", "n-sub", "新增上游通道"));
-  n.onclick = (ev) => {
-    ev.stopPropagation();
-    newUpstream();
-  };
-  return n;
-}
-
-function buildGwNode() {
-  const n = el("div", "node gateway");
-  const s = STATE.settings || {};
-  n.appendChild(el("div", "n-title", "乾坤机枢"));
-  n.appendChild(el("div", "n-sub", "一主一备 · 自动接管"));
-  const kv = (label, value, cls) => {
-    const row = el("div", "n-kv");
-    row.appendChild(el("span", "n-k", label));
-    row.appendChild(el("span", "n-v " + (cls || ""), value));
-    return row;
-  };
-  n.appendChild(kv("协议", s.protocol || "—", "mono"));
-  n.appendChild(kv("网关监听", `${s.listen_host || "—"}:${s.listen_port || "—"}`, "mono"));
-  n.onclick = (ev) => {
-    ev.stopPropagation();
-    selectObject("gw", "gw");
-  };
-  return n;
-}
-
-function buildKeyNode(k) {
-  const n = el("div", "node down");
-  const title = el("div", "n-title", k.label);
-  title.title = "双击改名";
-  title.ondblclick = (ev) => {
-    ev.stopPropagation();
-    startRenameKey(title, k);
-  };
-  n.appendChild(title);
-  n.appendChild(el("div", "n-sub mono", maskKey(k.key)));
-  const acts = el("div", "node-actions");
-  const cp = el("button", null, "复制");
-  cp.title = "复制 Key";
-  cp.onclick = (ev) => {
-    ev.stopPropagation();
-    navigator.clipboard.writeText(k.key).catch(() => {});
-    cp.textContent = "已复制";
-    setTimeout(() => (cp.textContent = "复制"), 1200);
-    toast("已复制这把 Key");
-  };
-  const del = el("button", "danger", "删除");
-  del.title = "删除该 Key";
-  del.onclick = (ev) => {
-    ev.stopPropagation();
-    deleteKey(k);
-  };
-  acts.appendChild(cp);
-  acts.appendChild(del);
-  n.appendChild(acts);
-  n.onclick = (ev) => {
-    ev.stopPropagation();
-    selectObject("key", k.id);
-  };
-  return n;
-}
-
-// 节点上就地改名：标题换成输入框，回车提交，Esc 取消
-function startRenameKey(title, k) {
-  if (title.querySelector("input")) return;
-  const inp = el("input", "rename-input");
-  inp.value = k.label;
-  title.textContent = "";
-  title.appendChild(inp);
-  inp.focus();
-  inp.select();
-  let done = false;
-  const finish = async (commit) => {
-    if (done) return;
-    done = true;
-      const val = inp.value.trim();
-      if (!commit || !val || val === k.label) {
-        title.textContent = k.label;
-        return;
-      }
-    title.textContent = val;
-    renameKey(k.id, val);
-  };
-  inp.onkeydown = (ev) => {
-    ev.stopPropagation();
-    if (ev.key === "Enter") finish(true);
-    else if (ev.key === "Escape") finish(false);
-  };
-  inp.onblur = () => finish(true);
-}
-
-// 右侧面板里的名称：失焦即存，不用额外的保存按钮
-function keyNameField(k) {
-  const wrap = el("div", "f");
-  const l = el("label");
-  l.appendChild(el("span", null, "名称"));
-  const inp = el("input");
-  inp.type = "text";
-  inp.value = k.label;
-  l.appendChild(inp);
-  wrap.appendChild(l);
-  const hint = el(
-    "div",
-    "f-hint",
-    "这把 Key 在拓扑图上的名字，随便起个好认的，比如 codex、备用机。改完失焦自动保存；也可以直接在拓扑图上双击名字改。"
-  );
-  wrap.appendChild(hint);
-  inp.oninput = () => {
-    if (draft && draft.kind === "key") draft.fields.label = inp.value;
-  };
-  inp.onkeydown = (ev) => {
-    ev.stopPropagation();
-    if (ev.key === "Enter") inp.blur();
-    else if (ev.key === "Escape") {
-      inp.value = k.label;
-      inp.blur();
-    }
-  };
-  inp.onblur = () => {
-    const val = inp.value.trim();
-    if (!val || val === k.label) {
-      inp.value = k.label;
-      return;
-    }
-    renameKey(k.id, val);
-  };
-  return wrap;
-}
-
-async function renameKey(id, label) {
   try {
-    await api("/api/keys/" + id, { method: "PUT", headers: jsonH(), body: JSON.stringify({ label }) });
-    toast("已改名：" + label);
+    await api("/api/settings", {
+      method: "PUT",
+      headers: jsonH(),
+      body: JSON.stringify({ protocols: next }),
+    });
+    toast(`${PLABEL[proto]} 已${cur.includes(proto) ? "停用" : "启用"}（实时生效）`);
     await loadState();
   } catch (e) {
-    toast("改名失败：" + e.message, "warn");
+    toast("切换失败：" + (e.message || e), "warn");
   }
 }
 
-function buildAddKey() {
-  const n = el("div", "node ghost");
-  n.appendChild(el("div", "n-title", "＋"));
-  n.appendChild(el("div", "n-sub", "新增下游 Key"));
-  n.onclick = (ev) => {
-    ev.stopPropagation();
-    newKey();
+async function setForced(id, proto) {
+  const nm = id ? upNameOf(id) : "";
+  try {
+    await api("/api/force", {
+      method: "POST",
+      headers: jsonH(),
+      body: JSON.stringify({ id: id || "", protocol: proto }),
+    });
+    await loadState();
+    annotate(proto, id ? `已锁定 · ${nm || id}` : "自动路由", "info");
+    toast(id ? `[${PLABEL[proto]}] 已锁定` : `[${PLABEL[proto]}] 已恢复自动路由`);
+  } catch (e) {
+    toast("切换失败：" + (e.message || e), "warn");
+  }
+}
+
+async function setExcluded(ids, proto) {
+  try {
+    await api("/api/exclude", {
+      method: "POST",
+      headers: jsonH(),
+      body: JSON.stringify({ ids: ids || [], protocol: proto }),
+    });
+    await loadState();
+    annotate(proto, ids && ids.length ? `已排除 ${ids.length}` : "自动路由", "info");
+    toast(ids && ids.length ? `[${PLABEL[proto]}] 已排除 ${ids.length} 条` : `[${PLABEL[proto]}] 已恢复全部参与路由`);
+  } catch (e) {
+    toast("设置失败：" + (e.message || e), "warn");
+  }
+}
+
+async function setLaneAuto(proto) {
+  try {
+    await api("/api/force", { method: "POST", headers: jsonH(), body: JSON.stringify({ id: "", protocol: proto }) });
+    await api("/api/exclude", { method: "POST", headers: jsonH(), body: JSON.stringify({ ids: [], protocol: proto }) });
+    await loadState();
+    annotate(proto, "自动路由", "info");
+    toast(`[${PLABEL[proto]}] 已恢复自动路由`);
+  } catch (e) {
+    toast("操作失败：" + (e.message || e), "warn");
+  }
+}
+
+async function newUpstream(protoHint) {
+  if (!(await guard())) return;
+  const n = (STATE.upstreams || []).length + 1;
+  const defName = `通道 ${n}`;
+  selected = { kind: "upstream", id: "__new__" };
+  draft = {
+    kind: "upstream",
+    id: "__new__",
+    isNew: true,
+    defaultName: defName,
+    hintProto: protoHint || "",
+    fields: {
+      name: defName,
+      provider: "",
+      base_url: "",
+      api_key: "",
+      model: "",
+      protocols: ["openai-responses", "openai-chat", "anthropic"],
+    },
+    models: [],
+    dirty: false,
   };
-  return n;
+  renderLanes();
+  renderDrawer();
+  openDrawer();
+  const first = $("#dockBody input[data-field='base_url']");
+  if (first) first.focus();
 }
 
-function renderTopology() {
-  const L = layout();
-  const nodes = $("#nodes");
-  const svg = $("#wires");
-  nodePos = {};
-  nodePos.__gw = { x: L.gw.x, y: L.gw.y };
-  $("#emptyHint").classList.toggle("hidden", L.ups.length > 0);
+async function newKey(protoHint) {
+  if (!(await guard())) return;
+  selected = { kind: "key", id: "__new__" };
+  draft = {
+    kind: "key",
+    id: "__new__",
+    isNew: true,
+    hintProto: protoHint || "",
+    fields: { label: "client", key: "" },
+    protocols: PROTOCOLS.slice(),
+    dirty: false,
+  };
+  renderLanes();
+  renderDrawer();
+  openDrawer();
+  const first = $("#dockBody input[data-field='key']");
+  if (first) first.focus();
+}
 
-  // 上游 / 下游 区域底色
-  const zoneUp = $("#zoneUp");
-  const zoneDown = $("#zoneDown");
-  const zoneH = L.tight ? 86 : 100;
-  const zoneOff = L.tight ? 40 : 50;
-  zoneUp.style.top = L.topY - zoneOff + "px";
-  zoneUp.style.height = zoneH + "px";
-  zoneDown.style.top = L.botY - zoneOff + "px";
-  zoneDown.style.height = zoneH + "px";
-
-  const edges = [];
-  for (let i = 0; i < L.slotCount; i++) {
-    const u = L.ups[i];
-    edges.push({
-      id: u ? "up:" + u.id : "ghost:" + i,
-      kind: u ? "up" : "ghost",
-      owner: u ? u.id : null,
-      health: u ? u.health : null,
-      x1: L.upX[i],
-      y1: L.topY + 26,
-      x2: L.gw.x,
-      y2: L.gw.y,
-    });
+async function deleteUpstream(id, wholeGroup) {
+  if (!id || id === "__new__") return;
+  if (!confirm(wholeGroup ? "删除整组凭据（所有协议口）？" : "删除本协议口？")) return;
+  try {
+    await api("/api/upstreams/" + id + (wholeGroup ? "?group=1" : ""), { method: "DELETE" });
+    selected = null;
+    draft = null;
+    await loadState();
+    renderLanes();
+    renderDrawer();
+  } catch (e) {
+    toast("删除失败：" + (e.message || e), "warn");
   }
-  L.keys.forEach((k, i) => {
-    edges.push({
-      id: "down:" + k.id,
-      kind: "down",
-      owner: k.id,
-      health: null,
-      x1: L.gw.x,
-      y1: L.gw.y,
-      x2: L.keyX[i],
-      y2: L.botY - 26,
-    });
-  });
-  renderWires(svg, edges);
+}
 
-  // 描述这一帧想要的节点
-  const want = [];
-  for (let i = 0; i < L.slotCount; i++) {
-    const u = L.ups[i];
-    const x = L.upX[i];
-    const tag = slotName(i);
-    if (u) {
-      nodePos[u.id] = { x, y: L.topY };
-      const hc = healthClass(u);
-      const sel = selected && selected.kind === "upstream" && selected.id === u.id ? " sel" : "";
-      const sub = u.provider;
-      const miss = missingFields(u).join(",");
-      want.push({
-        key: "up:" + u.id,
-        // ch-colored 不能丢：className 会被整体覆盖，通道配色靠它
-        cls: "node ch-colored" + (hc ? " " + hc : "") + sel,
-        x,
-        y: L.topY,
-        sig: JSON.stringify([
-          tag,
-          u.name,
-          sub,
-          // 健康状态进签名：徽标「断 / 降」是靠它出现的，
-          // 不进签名的话状态变化时节点不会重建
-          u.health || "",
-          u.base_url,
-          miss,
-          (STATE.settings || {}).forced_upstream_id === u.id ? "locked" : "",
-          isExcluded(u.id) ? "excluded" : "",
-        ]),
-        build: () => buildUpstreamNode(u, i),
+async function deleteKey(k) {
+  if (!k || !confirm(`删除下游 Key「${k.label}」？持有它的下游会立即失效。`)) return;
+  try {
+    await api("/api/keys/" + k.id, { method: "DELETE" });
+    selected = null;
+    draft = null;
+    await loadState();
+    renderLanes();
+    renderDrawer();
+  } catch (e) {
+    toast("删除失败：" + (e.message || e), "warn");
+  }
+}
+
+async function probeUpstream(id, model) {
+  try {
+    const res = await api(`/api/upstreams/${id}/probe`, {
+      method: "POST",
+      headers: jsonH(),
+      body: JSON.stringify({ model: model || "" }),
+    });
+    const ok = res.status >= 200 && res.status < 300;
+    pushLog(ok ? "info" : "warn", `探测 HTTP ${res.status} · ${res.ms}ms ${res.body || ""}`, "upstream-probe");
+    toast(`探测完成 HTTP ${res.status} · ${res.ms}ms`, ok ? "" : "warn");
+  } catch (e) {
+    toast("探测失败：" + (e.message || e), "warn");
+  }
+}
+
+async function fetchModels(id) {
+  try {
+    const res = await api(`/api/upstreams/${id}/models`, { method: "POST" });
+    if (!res.ok) {
+      toast("拉取模型失败：" + (res.body || "HTTP " + res.status), "warn");
+      return;
+    }
+    if (draft && draft.kind === "upstream") {
+      draft.models = res.models || [];
+    }
+    toast(`拉到 ${(res.models || []).length} 个模型`);
+    renderDrawer();
+    await loadState();
+  } catch (e) {
+    toast("拉取模型失败：" + (e.message || e), "warn");
+  }
+}
+
+async function saveDraft() {
+  if (!draft) return false;
+  try {
+    if (draft.kind === "upstream") {
+      const protocols = PROTOCOLS.filter((p) => (draft.fields.protocols || []).includes(p));
+      if (!protocols.length) {
+        toast("至少勾选一个对接通道", "warn");
+        return false;
+      }
+      const body = {
+        name: (draft.fields.name || "").trim() || draft.defaultName || "",
+        provider: (draft.fields.provider || "").trim(),
+        base_url: (draft.fields.base_url || "").trim(),
+        model: (draft.fields.model || "").trim(),
+        protocols,
+      };
+      if (draft.fields.api_key) body.api_key = draft.fields.api_key;
+      if (!body.name || !body.base_url) {
+        toast("名称与 Base URL 必填", "warn");
+        return false;
+      }
+      if (draft.isNew) {
+        const res = await api("/api/upstreams", {
+          method: "POST",
+          headers: jsonH(),
+          body: JSON.stringify(body),
+        });
+        if (res.note) toast("Base URL 已自动纠正：" + res.note, "warn");
+        // 新建后停在刚生成的协议口上，方便继续拉取模型 / 探测
+        await loadState();
+        if (res.id) {
+          selected = { kind: "upstream", id: res.id };
+          draft = null;
+          buildDraft();
+        } else {
+          selected = null;
+          draft = null;
+        }
+      } else {
+        const curU = (STATE.upstreams || []).find((x) => x.id === draft.id);
+        const groupN = curU ? credentialRows(curU).length : 1;
+        const baseChanged = !!(curU && (body.base_url || "").trim() !== (curU.base_url || "").trim());
+        const keyChanged = !!body.api_key;
+        if (
+          groupN > 1 &&
+          (baseChanged || keyChanged) &&
+          !confirm(
+            `该凭据有 ${groupN} 个同源协议口。修改${keyChanged ? " API Key" : ""}${baseChanged ? " Base URL" : ""} 会联动更新整组，是否继续？`
+          )
+        ) {
+          return false;
+        }
+        const res = await api("/api/upstreams/" + draft.id, {
+          method: "PUT",
+          headers: jsonH(),
+          body: JSON.stringify(body),
+        });
+        if (res.note) toast("Base URL 已自动纠正：" + res.note, "warn");
+        draft.dirty = false;
+        if (res.id && res.id !== draft.id) {
+          selected = { kind: "upstream", id: res.id };
+          draft = null;
+          await loadState();
+          buildDraft();
+        } else {
+          await loadState();
+        }
+      }
+      renderLanes();
+      renderDrawer();
+      return true;
+    }
+    if (draft.kind === "key") {
+      const protocols = PROTOCOLS.filter((p) => (draft.protocols || []).includes(p));
+      if (!protocols.length) {
+        toast("至少保留一个允许通道", "warn");
+        return false;
+      }
+      const label = (draft.fields.label || "").trim() || "client";
+      if (draft.isNew) {
+        const pasted = (draft.fields.key || "").trim();
+        const payload = { label, allowed_protocols: protocols };
+        if (pasted) payload.key = pasted;
+        const res = await api("/api/keys", {
+          method: "POST",
+          headers: jsonH(),
+          body: JSON.stringify(payload),
+        });
+        try {
+          await navigator.clipboard.writeText(res.key);
+        } catch (e) {}
+        toast((pasted ? "已创建：" : "已生成并复制：") + res.key);
+        draft.dirty = false;
+        await loadState();
+        selected = res.id ? { kind: "key", id: res.id } : null;
+        draft = null;
+        buildDraft();
+        renderLanes();
+        renderDrawer();
+        return true;
+      }
+      await api("/api/keys/" + draft.id, {
+        method: "PUT",
+        headers: jsonH(),
+        body: JSON.stringify({ label, allowed_protocols: protocols }),
       });
-    } else {
-      want.push({
-        key: "slot:" + i,
-        cls: "node ghost",
-        x,
-        y: L.topY,
-        sig: JSON.stringify([tag, "未配置", "点击添加上游"]),
-        build: () => buildGhostSlot(tag),
+      draft.dirty = false;
+      await loadState();
+      renderLanes();
+      renderDrawer();
+      return true;
+    }
+    if (draft.kind === "global") {
+      await api("/api/settings", {
+        method: "PUT",
+        headers: jsonH(),
+        body: JSON.stringify({
+          listen_host: draft.fields.listen_host,
+          listen_port: Number(draft.fields.listen_port),
+          max_switches_per_request: Number(draft.fields.max_switches_per_request),
+          max_switches_per_minute: Number(draft.fields.max_switches_per_minute),
+          min_residency_s: Number(draft.fields.min_residency_s),
+          precommit_budget_s: Number(draft.fields.precommit_budget_s),
+        }),
       });
+      await api("/api/rules", {
+        method: "PUT",
+        headers: jsonH(),
+        body: JSON.stringify({ rules: draft.rules, retry_after_commit: draft.retry }),
+      });
+      draft.dirty = false;
+      await loadState();
+      renderDrawer();
+      return true;
     }
+  } catch (e) {
+    toast("保存失败：" + (e.message || e), "warn");
+    return false;
   }
-
-  const addX = L.addX;
-  nodePos.__new__ = { x: addX, y: L.topY };
-  want.push({
-    key: "add",
-    cls: "node ghost",
-    x: addX,
-    y: L.topY,
-    sig: JSON.stringify(["新增", "＋", "新增上游通道"]),
-    build: buildAddUp,
-  });
-
-  const gs = STATE.settings || {};
-  want.push({
-    key: "gw",
-    cls: "node gateway" + (selected && selected.kind === "gw" ? " sel" : ""),
-    x: L.gw.x,
-    y: L.gw.y,
-    sig: JSON.stringify(["乾坤机枢", gs.protocol, gs.listen_host, gs.listen_port, "kv2"]),
-    build: buildGwNode,
-  });
-
-  L.keys.forEach((k, i) => {
-    want.push({
-      key: "key:" + k.id,
-      cls: "node down" + (selected && selected.kind === "key" && selected.id === k.id ? " sel" : ""),
-      x: L.keyX[i],
-      y: L.botY,
-      sig: JSON.stringify([k.label, maskKey(k.key)]),
-      build: () => buildKeyNode(k),
-    });
-  });
-
-  want.push({
-    key: "addkey",
-    cls: "node ghost",
-    x: L.keyX[L.keyX.length - 1],
-    y: L.botY,
-    sig: JSON.stringify(["＋", "新增下游 Key"]),
-    build: buildAddKey,
-  });
-
-  // 归并：能复用就复用，只改 class / 位置
-  const alive = new Set();
-  const ordered = [];
-  for (const d of want) {
-    alive.add(d.key);
-    let e = nodeEls.get(d.key);
-    if (!e || e.__sig !== d.sig) {
-      const ne = d.build();
-      ne.__sig = d.sig;
-      if (e) nodes.replaceChild(ne, e);
-else nodes.appendChild(ne);
-      e = ne;
-      nodeEls.set(d.key, e);
-    }
-    e.className = d.cls;
-    e.style.left = d.x + "px";
-    e.style.top = d.y + "px";
-    ordered.push(e);
-  }
-  for (const [k, e] of nodeEls) {
-    if (!alive.has(k)) {
-      e.remove();
-      nodeEls.delete(k);
-    }
-  }
-  // 统一叠放顺序（appendChild 移动已有节点，不重建）
-  for (const e of ordered) nodes.appendChild(e);
+  return true;
 }
 
-// ---------- 面板渲染 ----------
+// ---------- 抽屉与表单 ----------
 
-function renderPanels() {
-  renderInline();
-  renderGwConsole();
-  renderDock();
+function openDrawer() {
+  const drawer = $("#drawer");
+  drawer.classList.toggle("left", !!(draft && draft.kind === "key"));
+  drawer.classList.remove("hidden");
+  requestAnimationFrame(() => layoutWires());
+}
+function closeDrawer() {
+  $("#drawer").classList.add("hidden");
+  requestAnimationFrame(() => layoutWires());
 }
 
-function field(label, name, value, type, placeholder) {
-  const l = el("label");
-  l.appendChild(el("span", null, label));
-  const i = el("input");
-  i.type = type || "text";
-  i.value = value === undefined || value === null ? "" : value;
-  i.dataset.field = name;
-  if (placeholder) i.placeholder = placeholder;
-  i.oninput = () => setField(name, i.type === "number" ? Number(i.value) : i.value);
-  l.appendChild(i);
-  return l;
-}
-
-// 带提示说明的字段块：
-//   mode="tooltip" —— 画布小卡用，提示走鼠标 hover
-//   mode="inline"  —— 右侧抽屉用，提示显示在控件下方
 function fieldBlock(label, name, value, opts) {
   opts = opts || {};
   const wrap = el("div", "f");
@@ -1150,660 +2496,378 @@ function fieldBlock(label, name, value, opts) {
   i.oninput = () => setField(name, i.type === "number" ? Number(i.value) : i.value);
   l.appendChild(i);
   wrap.appendChild(l);
-  applyHint(wrap, l, i, opts.hint, opts.mode);
+  if (opts.hint) wrap.appendChild(el("div", "f-hint", opts.hint));
   return wrap;
 }
 
-function applyHint(wrap, labelEl, inputEl, hint, mode) {
-  if (!hint) return;
-  if (mode === "inline") {
-    wrap.appendChild(el("div", "f-hint", hint));
-  } else {
-    const t = el("span", "f-tip", "ⓘ");
-    t.title = hint;
-    const span = labelEl.querySelector("span");
-    if (span) span.appendChild(t);
-    else labelEl.appendChild(t);
-    if (inputEl) inputEl.title = hint;
-  }
-}
-
-// ---------- 探测模型 ----------
-// 探测必须先知道上游到底支持哪些模型，否则就是拿臆想的模型名去问，
-// 必然得到一个和真实可用性无关的假失败。
-function modelField(draft, opts) {
+function protocolsChks(label, selectedList, onToggle, opts) {
   opts = opts || {};
   const wrap = el("div", "f");
-  let probeBtn = null;
-  const l = el("label");
-  l.appendChild(el("span", null, "探测模型"));
-  const holder = el("div", "picker");
-  const btn = el("button", "picker-btn");
-  btn.type = "button";
-  btn.dataset.field = "model";
-  btn.textContent = draft.fields.model || "未选择模型";
-  btn.title = "探测时用哪个模型。先点下方「拉取模型」拿上游真实支持的清单";
-  const inp = el("input", "picker-input");
-  inp.type = "text";
-  inp.dataset.field = "model";
-  inp.value = draft.fields.model || "";
-  inp.placeholder = "模型名";
-  inp.style.display = "none";
-  // 模型名不走通用 setField：那个 syncField 是给监听 IP 用的，
-  // 会把模型名套上「本机回环 / 全部 IP」的样式和文案。
-  inp.oninput = () => {
-    draft.fields.model = inp.value;
-    draft.dirty = true;
-    btn.textContent = inp.value || "未选择模型";
-    if (probeBtn) probeBtn.disabled = !inp.value;
-    refreshDirtyMarks();
+  const top = el("div", "f-top");
+  top.appendChild(el("span", null, label));
+  const row = el("div", "chks");
+  const btns = [];
+  const sync = () => {
+    btns.forEach(({ b, p }) => {
+      const on = selectedList.includes(p);
+      b.classList.toggle("on", on);
+      b.querySelector(".box").textContent = on ? "✓" : "";
+    });
   };
-  holder.appendChild(btn);
-  holder.appendChild(inp);
-  l.appendChild(holder);
-  wrap.appendChild(l);
-
-  const row = el("div", "row");
-  const fetchBtn = mkBtn(
-    "",
-    "refresh",
-    "拉取模型",
-    "向上游 GET /v1/models 拉一份它真正支持的模型清单（只读，不计费）",
-    async () => {
-      if (draft.isNew) {
-        toast("先保存这条通道，再拉模型", "warn");
-        return;
-      }
-      fetchBtn.disabled = true;
-      fetchBtn.querySelector(".bt").textContent = "拉取中…";
-      try {
-        const res = await api("/api/upstreams/" + draft.id + "/models", { method: "POST" });
-        if (!res.ok) {
-          toast("拉取模型失败：" + (res.body || "HTTP " + res.status), "warn");
-          pushLog("warn", `拉取模型失败 ${draft.id}：HTTP ${res.status} ${res.body || ""}`);
-          return;
-        }
-        draft.models = res.models || [];
-        toast(`拉到 ${draft.models.length} 个模型`, "info");
-        pushLog("info", `拉取模型 ${draft.id}：${draft.models.length} 个（${draft.models.slice(0, 5).join("、")}${draft.models.length > 5 ? "…" : ""}）`);
-        renderPanels();
-      } finally {
-        fetchBtn.disabled = false;
-        fetchBtn.querySelector(".bt").textContent = "拉取模型";
-      }
-    }
-  );
-  row.appendChild(fetchBtn);
-  // 探测按钮紧挨「拉取模型」：拉完选一个模型，右边直接点探测
-  if (!draft.isNew) {
-    probeBtn = probeButton(draft);
-    row.appendChild(probeBtn);
-  }
-  wrap.appendChild(row);
-
-  btn.onclick = (ev) => {
-    ev.stopPropagation();
-    openModelMenu(btn, holder, draft);
-  };
-  applyHint(
-    wrap,
-    l,
-    null,
-    "探测用的模型。选好之后「探测」才会发请求（只发极短的一条，可能计费）。",
-    opts.mode
-  );
-  return wrap;
-}
-
-function openModelMenu(btn, holder, draft) {
-  if (openPickerMenu) {
-    openPickerMenu.remove();
-    openPickerMenu = null;
-    return;
-  }
-  const menu = el("div", "picker-menu");
-  const models = draft.models || [];
-  const closeMenu = () => {
-    menu.remove();
-    if (openPickerMenu === menu) openPickerMenu = null;
-  };
-  if (!models.length) {
-    const tip = el("div", "picker-item pi-custom", "还没有模型清单，点「拉取模型」");
-    menu.appendChild(tip);
-  }
-  models.forEach((m) => {
-    const b = el(
-      "button",
-      "picker-item" + (m === draft.fields.model ? " on" : ""),
-      m
-    );
-    b.type = "button";
-    b.onclick = (ev) => {
-      ev.stopPropagation();
-      closeMenu();
-      draft.fields.model = m;
-      draft.dirty = true;
-      btn.textContent = m;
-      refreshDirtyMarks();
-      renderPanels();
+  if (opts.actions) {
+    const acts = el("span", "chk-actions");
+    const all = el("button", "mini", "全选");
+    all.type = "button";
+    all.title = "勾选全部三条协议通道";
+    all.onclick = () => {
+      PROTOCOLS.forEach((p) => {
+        if (!selectedList.includes(p)) selectedList.push(p);
+      });
+      sync();
+      onToggle && onToggle(selectedList);
     };
-    menu.appendChild(b);
-  });
-  const custom = el("button", "picker-item pi-custom", "手动输入…");
-  custom.type = "button";
-  custom.onclick = (ev) => {
-    ev.stopPropagation();
-    closeMenu();
-    const inp = holder.querySelector("input.picker-input");
-    inp.style.display = "";
-    inp.focus();
-    inp.select();
-  };
-  menu.appendChild(custom);
-  menu.style.position = "fixed";
-  document.body.appendChild(menu);
-  const r = btn.getBoundingClientRect();
-  const mh = Math.min(menu.offsetHeight, 260);
-  const below = window.innerHeight - r.bottom;
-  const top = below < mh + 12 ? Math.max(8, r.top - mh - 4) : r.bottom + 4;
-  menu.style.left = r.left + "px";
-  menu.style.top = top + "px";
-  menu.style.minWidth = r.width + "px";
-  openPickerMenu = menu;
-  setTimeout(() => document.addEventListener("click", closeOnOutside, true), 0);
-  function closeOnOutside(e) {
-    if (holder.contains(e.target) || menu.contains(e.target)) return;
-    closeMenu();
-    document.removeEventListener("click", closeOnOutside, true);
+    const clr = el("button", "mini", "清空");
+    clr.type = "button";
+    clr.title = "一键清空全部通道勾选";
+    clr.onclick = () => {
+      selectedList.length = 0;
+      sync();
+      onToggle && onToggle(selectedList);
+    };
+    acts.appendChild(all);
+    acts.appendChild(clr);
+    top.appendChild(acts);
   }
-}
-
-// 探测按钮：没选模型就禁用，并说明为什么
-function probeButton(draft) {
-  const probe = mkBtn(
-    "",
-    "probe",
-    "探测",
-    draft.fields.model
-      ? `用「${draft.fields.model}」发一次最小请求，检查连通性与凭据（可能计费）`
-      : "先选一个探测模型：点「拉取模型」拿上游真实支持的清单，或手动输入",
-    async () => {
-      await probeUpstream(draft.id, draft.fields.model);
-    }
-  );
-  probe.disabled = !draft.fields.model;
-  return probe;
-}
-
-// 分段单选（不用原生 select，避免重绘时残留空白弹层）
-function radioBlock(label, name, value, options, opts) {
-  opts = opts || {};
-  const wrap = el("div", "f");
-  const l = el("label");
-  l.appendChild(el("span", null, label));
-  const group = el("div", "seg");
-  options.forEach((o) => {
-    const text = (opts.labels && opts.labels[o]) || o;
-    const b = el("button", "seg-btn" + (o === value ? " on" : ""), text);
+  wrap.appendChild(top);
+  PROTOCOLS.forEach((p) => {
+    const b = el("button", "chkbtn" + (selectedList.includes(p) ? " on" : ""));
     b.type = "button";
-    b.title = o;
-    b.dataset.field = name;
-    b.dataset.value = o;
+    b.dataset.value = p;
+    const box = el("span", "box", selectedList.includes(p) ? "✓" : "");
+    b.appendChild(box);
+    b.appendChild(document.createTextNode(PLABEL[p]));
+    b.title = `${PLABEL[p]} · ${PPATH[p]}`;
     b.onclick = () => {
-      setField(name, o);
-      group.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("on", x.dataset.value === o));
+      const idx = selectedList.indexOf(p);
+      if (idx >= 0) selectedList.splice(idx, 1);
+      else selectedList.push(p);
+      sync();
+      onToggle && onToggle(selectedList);
     };
-    group.appendChild(b);
+    btns.push({ b, p });
+    row.appendChild(b);
   });
-  l.appendChild(group);
-  wrap.appendChild(l);
-  applyHint(wrap, l, null, opts.hint, opts.mode);
+  wrap.appendChild(row);
   return wrap;
 }
 
-// 带说明的勾选项
-function ruleBlock(name, text, checked, hint, mode) {
-  const wrap = el("div", "f rule-f");
-  const l = el("label");
-  const i = el("input");
-  i.type = "checkbox";
-  i.dataset.rule = name;
-  i.checked = !!checked;
-  i.onchange = () => syncRule(name, i.checked);
-  l.appendChild(i);
-  l.appendChild(el("span", null, text));
-  wrap.appendChild(l);
-  applyHint(wrap, l, i, hint, mode);
-  return wrap;
-}
-
-// 按钮 + 提示（tooltip 或下方说明）
-function buttonWithHint(text, cls, onclick, hint, mode) {
-  const wrap = el("div", "bwrap");
-  const b = el("button", cls, text);
-  b.type = "button";
-  b.onclick = onclick;
-  if (hint) b.title = hint;
-  wrap.appendChild(b);
-  if (hint && mode === "inline") wrap.appendChild(el("div", "f-hint", hint));
-  return wrap;
-}
-
-// 名称输入：清空后在失焦时恢复默认名（新建上游时自动填好，可改）
-function nameField(draft, mode) {
-  const wrap = fieldBlock("名称", "name", draft.fields.name, {
-    placeholder: draft.defaultName || "",
-    hint: HINTS.up_name,
-    mode,
-  });
-  const i = wrap.querySelector("input");
-  i.onblur = () => {
-    if (!i.value.trim() && draft.defaultName) setField("name", draft.defaultName);
-  };
-  return wrap;
-}
-
-function selectField(label, name, value, options) {
-  const l = el("label");
-  l.appendChild(el("span", null, label));
-  const s = el("select");
-  s.dataset.field = name;
-  options.forEach((o) => {
-    const opt = el("option", null, o);
-    opt.value = o;
-    if (o === value) opt.selected = true;
-    s.appendChild(opt);
-  });
-  s.onchange = () => setField(name, s.value);
-  l.appendChild(s);
-  return l;
-}
-
-// ---------- 监听主机选择器 ----------
-// 监听地址不能靠手打：本机 IP 会变。本机回环 / 全部 IP / 本机各 IP 做成下拉，
-// 另留「自定义…」入口填任意地址。
-const HOST_LOOPBACK = "127.0.0.1";
-const HOST_ALL = "0.0.0.0";
-let openPickerMenu = null;
-
-function knownHost(v) {
-  return v === HOST_LOOPBACK || v === HOST_ALL || (STATE.local_ips || []).indexOf(v) >= 0;
-}
-
-// 监听范围的类别，决定下拉项与已选按钮的配色
-function hostClass(v) {
-  if (v === HOST_LOOPBACK) return "pi-loopback";
-  if (v === HOST_ALL) return "pi-all";
-  if ((STATE.local_ips || []).indexOf(v) >= 0) return "pi-specific";
-  return "pi-custom";
-}
-
-function hostLabel(v) {
-  if (v === HOST_LOOPBACK) return "本机回环 " + v;
-  if (v === HOST_ALL) return "本机全部 IP " + v;
-  if ((STATE.local_ips || []).indexOf(v) >= 0) return "指定 IP " + v;
-  return v || "—";
-}
-
-function hostField(name, value, opts) {
-  opts = opts || {};
-  const wrap = el("div", "f");
-  const l = el("label");
-  l.appendChild(el("span", null, opts.label || "监听 IP"));
-  const holder = el("div", "picker");
-  const btn = el("button", "picker-btn");
-  btn.type = "button";
-  btn.dataset.field = name;
-  btn.dataset.value = value;
-  btn.classList.add(hostClass(value));
-  btn.textContent = hostLabel(value);
-  const inp = el("input", "picker-input");
-  inp.type = "text";
-  inp.dataset.field = name;
-  inp.value = value;
-  inp.style.display = knownHost(value) ? "none" : "";
-  inp.oninput = () => setField(name, inp.value);
-  holder.appendChild(btn);
-  holder.appendChild(inp);
-  l.appendChild(holder);
-  wrap.appendChild(l);
-  applyHint(wrap, l, null, opts.hint, opts.mode);
-
-  btn.onclick = (ev) => {
-    ev.stopPropagation();
-    openHostMenu(btn, holder);
-  };
-  return wrap;
-}
-
-function openHostMenu(btn, holder) {
-  if (openPickerMenu) {
-    openPickerMenu.remove();
-    openPickerMenu = null;
+function renderDrawer() {
+  const body = $("#dockBody");
+  const title = $("#dockTitle");
+  $("#drawer").classList.toggle("left", !!(draft && draft.kind === "key"));
+  body.innerHTML = "";
+  if (poolMenu) {
+    poolMenu.remove();
+    poolMenu = null;
+  }
+  if (!draft || !selected) {
+    title.textContent = "管理概览";
+    body.appendChild(renderOverview());
     return;
   }
-  const menu = el("div", "picker-menu");
-  const name0 = btn.dataset.field;
-  const inp = holder.querySelector("input.picker-input");
-  const closeMenu = () => {
-    menu.remove();
-    if (openPickerMenu === menu) openPickerMenu = null;
-  };
-  const add = (val, label, hint, cls) => {
-    const b = el(
-      "button",
-      "picker-item" + (val === btn.dataset.value ? " on" : "") + (cls ? " " + cls : ""),
-      label
-    );
-    b.type = "button";
-    if (hint) b.title = hint;
-    b.onclick = (ev) => {
-      ev.stopPropagation();
-      closeMenu();
-      setField(name0, val);
-      btn.dataset.value = val;
-      btn.textContent = hostLabel(val);
-      inp.style.display = knownHost(val) ? "none" : "";
-    };
-    menu.appendChild(b);
-  };
-  add(HOST_LOOPBACK, "本机回环  " + HOST_LOOPBACK, "只接受本机访问，外部连不上", "pi-loopback");
-  add(HOST_ALL, "本机全部 IP  " + HOST_ALL, "监听所有网卡，允许局域网访问", "pi-all");
-  (STATE.local_ips || []).forEach((ip) => add(ip, "指定 IP  " + ip, "只监听这张网卡", "pi-specific"));
-  const custom = el("button", "picker-item pi-custom", "自定义…");
-  custom.type = "button";
-  custom.onclick = (ev) => {
-    ev.stopPropagation();
-    closeMenu();
-    inp.style.display = "";
-    inp.focus();
-    inp.select();
-  };
-  menu.appendChild(custom);
-  // 菜单用 fixed 定位，避免被画布的 overflow 裁掉
-  menu.style.position = "fixed";
-  document.body.appendChild(menu);
-  const r = btn.getBoundingClientRect();
-  const mh = Math.min(menu.offsetHeight, 260);
-  const below = window.innerHeight - r.bottom;
-  const top = below < mh + 12 ? Math.max(8, r.top - mh - 4) : r.bottom + 4;
-  menu.style.left = r.left + "px";
-  menu.style.top = top + "px";
-  menu.style.minWidth = r.width + "px";
-  openPickerMenu = menu;
-  setTimeout(() => document.addEventListener("click", closeOnOutside, true), 0);
-  function closeOnOutside(e) {
-    if (holder.contains(e.target) || menu.contains(e.target)) return;
-    closeMenu();
-    document.removeEventListener("click", closeOnOutside, true);
+  if (draft.kind === "upstream") {
+    title.textContent = draft.isNew ? "新增上游凭据" : "上游协议口";
+    renderUpstreamForm(body);
+  } else if (draft.kind === "key") {
+    title.textContent = draft.isNew ? "新增下游 Key" : "下游 Key";
+    if (draft.isNew) renderNewKeyForm(body);
+    else renderKeyForm(body);
+  } else if (draft.kind === "global") {
+    title.textContent = "全局设置";
+    renderGlobalForm(body);
   }
 }
 
-function renderInline() {
-  const box = $("#inline");
-  box.innerHTML = "";
-  if (!draft || draft.kind !== "upstream") {
-    box.classList.add("hidden");
-    renderLinks();
-    return;
+function renderOverview() {
+  const frag = document.createDocumentFragment();
+  const s = STATE.settings || {};
+  const sec = el("div", "sec");
+  sec.appendChild(el("h3", null, "网关概览"));
+  sec.appendChild(el("div", "po-line", `监听 ${s.listen_host || "—"}:${s.listen_port || "—"}`));
+  sec.appendChild(el("div", "po-line", `启用协议 ${enabledProtocols().map((p) => PLABEL[p]).join(" / ") || "无"}`));
+  sec.appendChild(el("div", "po-line", `单请求最大切换 ${s.max_switches_per_request} ｜ 每分钟 ${s.max_switches_per_minute}`));
+  sec.appendChild(el("div", "po-line", `最小驻留 ${s.min_residency_s}s ｜ 提交前预算 ${s.precommit_budget_s}s`));
+  frag.appendChild(sec);
+
+  // 用量
+  if (usageCache && usageCache.total) {
+    const t = usageCache.total || {};
+    const us = el("div", "sec");
+    us.appendChild(el("h3", null, `用量（近 ${usageCache.days} 天）`));
+    us.appendChild(el("div", "po-line", `请求 ${t.requests || 0} ｜ 入 ${t.input_tokens || 0} ｜ 出 ${t.output_tokens || 0} ｜ 总 ${t.total_tokens || 0} token`));
+    (usageCache.by_upstream || []).slice(0, 8).forEach((u) => {
+      us.appendChild(el("div", "po-line", `${u.name || "未命名"} · ${u.requests || 0} 次 · ${u.total_tokens || 0} token`));
+    });
+    frag.appendChild(us);
   }
-  const pos = nodePos[draft.id];
-  const stage = $("#stage");
-  const w = stage.clientWidth;
-  box.classList.remove("hidden");
-  const u = STATE.upstreams.find((x) => x.id === draft.id);
-  const color = draft.isNew ? "#c3c8d0" : healthColor(u);
-  box.style.borderColor = color;
-  if (pos) {
-    const left = Math.min(Math.max(8, pos.x - 150), w - 296);
-    box.style.left = left + "px";
-    box.style.top = Math.max(8, pos.y + 32) + "px";
-  }
-  box.appendChild(el("div", "po-title", draft.isNew ? "新增上游通道" : u ? u.name : "上游通道"));
-  box.appendChild(
-    el(
-      "div",
-      "hint",
-      draft.isNew
-        ? "填好接入参数后点「添加」，新通道会立刻纳入自动切换候选。"
-        : "这条上游的接入参数，改动后点「保存」生效。"
-    )
+
+  PROTOCOLS.forEach((p) => {
+    const ups = upstreamsOf(p);
+    const ks = keysOf(p);
+    const sec = el("div", "sec");
+    sec.appendChild(el("h3", null, `${PLABEL[p]} · ${PPATH[p]}`));
+    if (!ups.length) sec.appendChild(el("div", "po-line", "本泳道还没有上游"));
+    ups.forEach((u) => {
+      const row = el("div", "po-card");
+      row.style.cursor = "pointer";
+      row.appendChild(el("div", "po-card-t", u.name));
+      row.appendChild(el("div", "po-line", `${u.provider || "—"} ｜ ${u.base_url}`));
+      row.appendChild(el("div", "po-line", `健康 ${u.health} ｜ ${isLocked(u) ? "已锁定" : isExcluded(u) ? "已排除" : "参与自动路由"}`));
+      row.onclick = () => selectObject("upstream", u.id);
+      sec.appendChild(row);
+    });
+    if (ks.length) sec.appendChild(el("div", "po-line", `下游 Key：${ks.map((k) => k.label).join("、")}`));
+    frag.appendChild(sec);
+  });
+  return frag;
+}
+
+function renderUpstreamForm(body) {
+  const d = draft;
+  const isNew = d.isNew;
+  const u = isNew ? null : (STATE.upstreams || []).find((x) => x.id === d.id);
+  const sec = el("div", "sec");
+  const h = el("h3", null, isNew ? "新增上游凭据" : (u ? u.name : "上游协议口"));
+  if (d.dirty) h.appendChild(el("small", null, "（未保存）"));
+  sec.appendChild(h);
+  sec.appendChild(
+    el("div", "hint", isNew
+      ? "填好接入参数并勾选可对接的通道；每个通道会生成一条独立的协议口（健康/锁定/统计互不影响）。"
+      : `所属协议泳道：${PLABEL[(u && u.protocol) || "openai-responses"]}（协议口不在此处修改，用通道勾选增删）`)
   );
+  if (!isNew && u) {
+    sec.appendChild(el("div", "po-line", `端址根 ${u.site_root || "—"}`));
+    if (credentialRows(u).length > 1) {
+      sec.appendChild(el("div", "po-line", `同源同秘钥组：${credentialProtocols(u).map((p) => PLABEL[p]).join(" / ")}（修改地址或 key 将联动整组）`));
+    }
+  }
   const f = el("div", "form");
-  f.appendChild(nameField(draft, "tooltip"));
-  const provBlock = fieldBlock("Provider", "provider", draft.fields.provider, { hint: HINTS.up_provider, mode: "tooltip" });
-  f.appendChild(provBlock);
-  f.appendChild(fieldBlock("Base URL", "base_url", draft.fields.base_url, { hint: HINTS.up_base, mode: "tooltip" }));
-  autoFillProvider(f, provBlock, draft);
+  f.appendChild(fieldBlock("名称", "name", d.fields.name, { hint: HINTS.up_name }));
+  f.appendChild(fieldBlock("Provider", "provider", d.fields.provider, { placeholder: "留空自动取域名", hint: HINTS.up_provider }));
+  f.appendChild(fieldBlock("Base URL", "base_url", d.fields.base_url, { placeholder: "https://relay.example.com", hint: HINTS.up_base }));
   f.appendChild(
-    fieldBlock("API Key", "api_key", draft.fields.api_key, {
+    fieldBlock("API Key", "api_key", d.fields.api_key, {
       type: "password",
-      placeholder: "留空则不修改",
+      placeholder: isNew ? "上游密钥" : "留空则不修改",
       hint: HINTS.up_key,
-      mode: "tooltip",
     })
   );
-  f.appendChild(modelField(draft, { mode: "tooltip" }));
-  box.appendChild(f);
-  // 图示：按钮文字前面的小图标（内联 SVG，无外部依赖）
+
+  // 探测模型
+  const mf = el("div", "f");
+  mf.appendChild(el("span", null, "探测模型"));
+  const mi = el("input");
+  mi.type = "text";
+  mi.dataset.field = "model";
+  mi.value = d.fields.model || "";
+  mi.placeholder = "选择或输入一个模型名";
+  mi.oninput = () => setField("model", mi.value);
+  const ml = document.createElement("datalist");
+  ml.id = "haModelList";
+  (d.models || []).forEach((m) => {
+    const o = document.createElement("option");
+    o.value = m;
+    ml.appendChild(o);
+  });
+  mi.setAttribute("list", "haModelList");
+  mf.appendChild(mi);
+  mf.appendChild(ml);
+  const mrow = el("div", "row");
+  const fetchBtn = mkBtn("sm", "refresh", "拉取模型", "向上游拉取 /v1/models（只读，不计费）", async () => {
+    if (isNew) {
+      toast("先保存这条凭据，再拉模型", "warn");
+      return;
+    }
+    fetchBtn.disabled = true;
+    try {
+      await fetchModels(d.id);
+    } finally {
+      fetchBtn.disabled = false;
+    }
+  });
+  mrow.appendChild(fetchBtn);
+  if (!isNew) {
+    const probeBtn = mkBtn("sm", "probe", "探测", "用当前模型发一次最小请求（可能计费）", () => probeUpstream(d.id, d.fields.model));
+    mrow.appendChild(probeBtn);
+  }
+  mf.appendChild(mrow);
+  mf.appendChild(el("div", "f-hint", "探测前先拉取模型清单，拿上游真实支持的模型名，避免假失败。"));
+  f.appendChild(mf);
+
+  // 通道勾选
+  const chWrap = protocolsChks("可对接通道", d.fields.protocols, () => markDirty(), { actions: true });
+  chWrap.appendChild(el("div", "f-hint", HINTS.channels));
+  f.appendChild(chWrap);
+  sec.appendChild(f);
+
   const row = el("div", "row");
-  const save = el("button", "btn primary");
-  if (!draft.isNew) save.appendChild(icon("save"));
-  save.appendChild(el("span", "bt", draft.isNew ? "添加" : "保存"));
-  save.title = draft.isNew ? "创建这条上游通道" : "把改动写回这条上游通道";
+  const saveBtn = el("button", "btn primary", isNew ? "添加" : "保存");
+  saveBtn.dataset.dirtyMark = "1";
+  saveBtn.onclick = () => saveDraft();
+  row.appendChild(saveBtn);
+  sec.appendChild(row);
+
+  if (!isNew && u) {
+    // 路由模式（按本协议泳道）
+    const locks = laneLocks(u.protocol);
+    const forced = locks.forced === u.id;
+    const excluded = locks.excluded.includes(u.id);
+    sec.appendChild(el("div", "sub-title", `本泳道路由（${PLABEL[u.protocol]}）`));
+    const rrow = el("div", "row");
+    rrow.appendChild(
+      mkBtn(forced ? "primary" : "", "lock", forced ? "恢复自动" : "锁定此通道",
+        forced ? "取消本泳道锁定，回到自动路由" : "在本泳道内优先走这条通道；它不可用时仍会回退到同池其它通道。",
+        () => setForced(forced ? "" : u.id, u.protocol))
+    );
+    rrow.appendChild(
+      mkBtn(excluded ? "primary" : "", "ban", excluded ? "取消排除" : "排除此通道",
+        excluded ? "把这条通道放回本泳道自动候选池" : "这条通道不参与本泳道新请求的自动路由（仍探测健康）",
+        async () => {
+          const cur = laneLocks(u.protocol).excluded.slice();
+          const next = excluded ? cur.filter((x) => x !== u.id) : cur.concat([u.id]);
+          await setExcluded(next, u.protocol);
+        })
+    );
+    sec.appendChild(rrow);
+    sec.appendChild(el("div", "po-line", `当前路由：${forced ? "已锁定此通道" : excluded ? "已排除（不参与自动路由）" : "参与自动路由"}`));
+
+    const drow = el("div", "row");
+    drow.appendChild(mkBtn("danger", "trash", "删除本协议口", "只移除当前协议泳道里的这个口", () => deleteUpstream(u.id, false)));
+    if (credentialRows(u).length > 1) {
+      drow.appendChild(mkBtn("danger", "trash", "删除整组", "移除同一凭据在所有泳道的协议口", () => deleteUpstream(u.id, true)));
+    }
+    sec.appendChild(drow);
+  }
+  body.appendChild(sec);
+}
+
+function renderKeyForm(body) {
+  const d = draft;
+  const k = (STATE.keys || []).find((x) => x.id === d.id);
+  const sec = el("div", "sec");
+  if (!k) {
+    sec.appendChild(el("div", "po-line", "该 Key 已被删除"));
+    body.appendChild(sec);
+    return;
+  }
+  const lf = el("div", "f");
+  lf.appendChild(el("span", null, "名称"));
+  const inp = el("input");
+  inp.type = "text";
+  inp.value = d.fields.label;
+  inp.oninput = () => setField("label", inp.value);
+  lf.appendChild(inp);
+  sec.appendChild(lf);
+  sec.appendChild(el("div", "po-key", k.key));
+  const row = el("div", "row");
+  row.appendChild(mkBtn("", "copy", "复制", "复制这把 Key", () => {
+    navigator.clipboard.writeText(k.key).catch(() => {});
+    toast("已复制这把 Key");
+  }));
+  row.appendChild(mkBtn("danger", "trash", "删除", "删除后持有它的下游立即失效", () => deleteKey(k)));
+  sec.appendChild(row);
+
+  const ch = protocolsChks("允许调用的通道", d.protocols, () => markDirty(), { actions: true });
+  ch.appendChild(el("div", "f-hint", "取消某协议授权后，该协议请求立即返回 403；其它协议不受影响。"));
+  sec.appendChild(ch);
+
+  const srow = el("div", "row");
+  const save = el("button", "btn primary", "保存通道授权");
+  save.dataset.dirtyMark = "1";
+  save.onclick = () => saveDraft();
+  srow.appendChild(save);
+  sec.appendChild(srow);
+  sec.appendChild(el("div", "f-hint", "这把 Key 每个允许的通道在对应泳道各有一个口；同一把 Key 的多个口以右侧灰色虚线联系线归组。"));
+  body.appendChild(sec);
+}
+
+function renderNewKeyForm(body) {
+  const d = draft;
+  const sec = el("div", "sec");
+  sec.appendChild(
+    el("div", "hint", "填名称与可选的自定义 key（留空自动生成 sk_own_*），勾选允许调用的通道；每把 key 在每个允许通道的泳道各有一个口。")
+  );
+  const f = el("div", "form");
+  f.appendChild(fieldBlock("名称", "label", d.fields.label, { placeholder: "client" }));
+  f.appendChild(
+    fieldBlock("Key（留空自动生成）", "key", d.fields.key, {
+      placeholder: "sk_own_… 或粘贴已有 key",
+      hint: "粘贴的 key 至少 8 个字符且不能重复；留空则自动生成并复制到剪贴板。",
+    })
+  );
+  sec.appendChild(f);
+  const ch = protocolsChks("允许调用的通道", d.protocols, () => markDirty(), { actions: true });
+  ch.appendChild(el("div", "f-hint", "默认全选三路；取消某协议授权后，该协议请求立即返回 403。"));
+  sec.appendChild(ch);
+  const row = el("div", "row");
+  const save = el("button", "btn primary", "创建 Key");
+  save.dataset.dirtyMark = "1";
   save.onclick = () => saveDraft();
   row.appendChild(save);
-  if (!draft.isNew) {
-    const del = mkBtn("danger", "trash", "删除", "移除这条上游通道", () => deleteUpstream(draft.id));
-    row.appendChild(del);
-  }
-  box.appendChild(row);
-  if (!draft.isNew) {
-    const row2 = el("div", "row");
-    const forced = (STATE.settings || {}).forced_upstream_id === draft.id;
-    const forceBtn = mkBtn(
-      forced ? "primary" : "",
-      "lock",
-      forced ? "恢复自动" : "锁定此通道",
-      forced
-        ? "取消手动锁定，回到自动路由（健康优先 + 会话粘性）"
-        : "手动把路由锁到这条通道；它不可用时仍会自动切走。锁定与「排除」互斥，锁定会解除本通道的排除状态。",
-      () => setForcedUpstream(forced ? "" : draft.id)
-    );
-    row2.appendChild(forceBtn);
-    const exc = isExcluded(draft.id);
-    const excBtn = mkBtn(
-      exc ? "excluded-on" : "",
-      "ban",
-      exc ? "取消排除" : "排除此通道",
-      exc
-        ? "这条通道目前不参与自动路由。点一下把它放回候选池。"
-        : "把这条通道移出自动路由候选池（仍会探测健康）。排除与「锁定」互斥，排除会解除本通道的锁定。",
-      async () => {
-        const cur = ((STATE.settings || {}).excluded_upstream_ids || []).slice();
-        const next = exc ? cur.filter((x) => x !== draft.id) : cur.concat([draft.id]);
-        await setExcluded(next);
-      }
-    );
-    row2.appendChild(excBtn);
-    box.appendChild(row2);
-  }
-  renderLinks();
+  sec.appendChild(row);
+  body.appendChild(sec);
 }
 
-async function setForcedUpstream(id) {
-  try {
-    await api("/api/force", { method: "POST", headers: jsonH(), body: JSON.stringify({ id }) });
-    await loadState();
-    toast(id ? "已锁定到该通道" : "已恢复自动路由");
-  } catch (e) {
-    toast("切换失败：" + (e.message || e), "warn");
-  }
-}
-
-async function setExcluded(ids) {
-  try {
-    await api("/api/exclude", { method: "POST", headers: jsonH(), body: JSON.stringify({ ids }) });
-    await loadState();
-    toast(ids && ids.length ? "已排除 " + ids.length + " 条通道" : "已恢复全部通道参与路由");
-  } catch (e) {
-    toast("设置失败：" + (e.message || e), "warn");
-  }
-}
-
-function isExcluded(id) {
-  return ((STATE.settings || {}).excluded_upstream_ids || []).includes(id);
-}
-
-// 手动锁定的通道 id
-function isForced(id) {
-  return !!id && ((STATE.settings || {}).forced_upstream_id || "") === id;
-}
-
-// 一条上游边的流量性质：
-//   locked   —— 手动锁定，钉死走这条
-//   residual —— 已被排除，但还有请求在途（排空流量）
-//   normal   —— 正常参与自动路由
-// 锁定与排除互斥，同一条通道不会同时是两种状态。
-function upFlowKind(ownerId) {
-  if (!ownerId) return "normal";
-  if (isForced(ownerId)) return "locked";
-  if (isExcluded(ownerId)) return "residual";
-  return "normal";
-}
-
-function healthColor(u) {
-  if (!u) return "#2e7d32";
-  if (u.health === "down") return "#b3261e";
-  if (u.health === "degraded") return "#c58a00";
-  return "#2e7d32";
-}
-
-// 节点上只显示 首 + *** + 尾，完整值在右侧详情里看
-function maskKey(key) {
-  if (!key) return "";
-  if (key.length <= 12) return key.slice(0, 3) + "***" + key.slice(-2);
-  return key.slice(0, 6) + "***" + key.slice(-4);
-}
-
-function renderGwConsole() {
-  const box = $("#gwConsole");
-  box.innerHTML = "";
-  if (!draft || draft.kind !== "gw") {
-    box.classList.add("hidden");
-    renderLinks();
-    return;
-  }
-  // 右侧抽屉打开时，配置内容搬进抽屉，画布左侧不再显示控制台
-  if (!$("#drawer").classList.contains("hidden")) {
-    box.classList.add("hidden");
-    renderLinks();
-    return;
-  }
-  box.classList.remove("hidden");
-  const stage = $("#stage");
-  box.classList.toggle("compact", stage.clientWidth < 760);
-  box.appendChild(el("div", "po-title", "网关控制台"));
-  // 快速设置：协议 / 监听 IP / 端口 三项就地可改，改完点「保存」
-  const form = el("div", "form");
-  form.appendChild(
-    radioBlock("协议", "protocol", draft.fields.protocol, PROTOCOLS, {
-      hint: HINTS.protocol,
-      mode: "tooltip",
-      labels: { "openai-responses": "responses", "openai-chat": "chat", anthropic: "anthropic" },
-    })
-  );
-  form.appendChild(
-    hostField("listen_host", draft.fields.listen_host, { hint: HINTS.listen_host, mode: "tooltip" })
-  );
-  form.appendChild(
-    fieldBlock("端口", "listen_port", draft.fields.listen_port, {
-      type: "number",
-      hint: HINTS.listen_port,
-      mode: "tooltip",
-    })
-  );
-  box.appendChild(form);
-  const row = el("div", "row");
-  const save = el("button", "btn primary", "保存");
-  save.dataset.dirtyMark = "1";
-  save.title = "把协议、监听地址写入配置";
-  save.onclick = (ev) => {
-    ev.stopPropagation();
-    saveDraft();
-  };
-  row.appendChild(save);
-  const cancel = el("button", "btn", "取消");
-  cancel.title = "放弃本次修改";
-  cancel.onclick = (ev) => {
-    ev.stopPropagation();
-    cancelDraft();
-  };
-  row.appendChild(cancel);
-  const more = el("button", "btn", "更多…");
-  more.title = "在右侧面板调整全部参数：切换预算、故障转移规则等";
-  more.onclick = (ev) => {
-    // 重绘会摘掉当前按钮，必须阻止冒泡，否则画布会当成"点空白"取消选中
-    ev.stopPropagation();
-    openDrawer();
-  };
-  row.appendChild(more);
-  box.appendChild(row);
-  renderLinks();
-}
-
-// 网关控制台的控件组（画布控制台与右侧抽屉共用）
-function gwControls(mode) {
-  const wrap = el("div");
+function renderGlobalForm(body) {
+  const d = draft;
+  const s = STATE.settings || {};
+  const sec = el("div", "sec");
+  const h = el("h3", null, "全局设置");
+  if (d.dirty) h.appendChild(el("small", null, "（未保存）"));
+  sec.appendChild(h);
+  sec.appendChild(el("div", "hint", "全局共享：监听地址、切换规则、预算与用量。协议开关/上游/Key 在各泳道和卡片里管理。"));
   const f = el("div", "form");
-  f.appendChild(radioBlock("协议", "protocol", draft.fields.protocol, PROTOCOLS, { hint: HINTS.protocol, mode }));
-  f.appendChild(hostField("listen_host", draft.fields.listen_host, { hint: HINTS.listen_host, mode }));
-  f.appendChild(fieldBlock("监听端口", "listen_port", draft.fields.listen_port, { type: "number", hint: HINTS.listen_port, mode }));
-  f.appendChild(
-    fieldBlock("单请求最大切换", "max_switches_per_request", draft.fields.max_switches_per_request, {
-      type: "number",
-      hint: HINTS.max_switches,
-      mode,
-    })
-  );
-  f.appendChild(
-    fieldBlock("每分钟最大切换", "max_switches_per_minute", draft.fields.max_switches_per_minute, {
-      type: "number",
-      hint: HINTS.switch_per_minute,
-      mode,
-    })
-  );
-  f.appendChild(fieldBlock("最小驻留(秒)", "min_residency_s", draft.fields.min_residency_s, { type: "number", hint: HINTS.residency, mode }));
-  f.appendChild(
-    fieldBlock("提交前预算(秒)", "precommit_budget_s", draft.fields.precommit_budget_s, { type: "number", hint: HINTS.budget, mode })
-  );
-  wrap.appendChild(f);
+  f.appendChild(fieldBlock("监听地址", "listen_host", d.fields.listen_host, { hint: HINTS.listen_host }));
+  f.appendChild(fieldBlock("监听端口", "listen_port", d.fields.listen_port, { type: "number", hint: HINTS.listen_port }));
+  f.appendChild(fieldBlock("单请求最大切换", "max_switches_per_request", d.fields.max_switches_per_request, { type: "number", hint: HINTS.max_switches }));
+  f.appendChild(fieldBlock("每分钟最大切换", "max_switches_per_minute", d.fields.max_switches_per_minute, { type: "number", hint: HINTS.switch_per_minute }));
+  f.appendChild(fieldBlock("最小驻留(秒)", "min_residency_s", d.fields.min_residency_s, { type: "number", hint: HINTS.residency }));
+  f.appendChild(fieldBlock("提交前预算(秒)", "precommit_budget_s", d.fields.precommit_budget_s, { type: "number", hint: HINTS.budget }));
+  sec.appendChild(f);
 
-  wrap.appendChild(el("div", "sub-title", "触发自动切换的状态"));
-  const rules = el("div", "rules");
+  sec.appendChild(el("div", "sub-title", "触发自动切换的状态"));
+  const rules = el("div", "form");
   Object.keys(RULE_LABELS).forEach((k) => {
-    // 「已提交后不重试」是固定行为，不给勾选框；
-    // 想要"已提交后仍重试"请用下面的危险开关。
     if (k === "post_commit_break") {
-      const fixed = el("div", "f rule-fixed");
+      const fixed = el("div", "rule-fixed");
       fixed.appendChild(el("span", "fixed-tag", "固定"));
       fixed.appendChild(el("span", null, "已提交后不重试"));
       rules.appendChild(fixed);
-      const note = el("div", "f-hint", RULE_HINTS[k] + "（如需强制重试，见下方危险开关）");
-      rules.appendChild(note);
+      rules.appendChild(el("div", "f-hint", RULE_HINTS[k]));
       return;
     }
-    rules.appendChild(ruleBlock(k, RULE_LABELS[k], draft.rules[k], RULE_HINTS[k], mode));
+    const w = el("div", "f rule-f");
+    const l = el("label");
+    const i = el("input");
+    i.type = "checkbox";
+    i.checked = !!d.rules[k];
+    i.onchange = () => setRule(k, i.checked);
+    l.appendChild(i);
+    l.appendChild(el("span", null, RULE_LABELS[k]));
+    w.appendChild(l);
+    w.appendChild(el("div", "f-hint", RULE_HINTS[k]));
+    rules.appendChild(w);
   });
-  wrap.appendChild(rules);
+  sec.appendChild(rules);
 
-  const dz = el("div", "danger-zone");
-  const dzf = el("div", "f");
-  const rl = el("label");
+  const dz = el("div", "danger-zone" + (d.retry ? " on" : ""));
+  const dl = el("label");
+  dl.style.display = "flex";
+  dl.style.alignItems = "center";
+  dl.style.gap = "6px";
   const ri = el("input");
   ri.type = "checkbox";
-  ri.dataset.retry = "1";
-  ri.checked = draft.retry;
+  ri.checked = !!d.retry;
   ri.onchange = () => {
     if (ri.checked) {
       const ans = prompt("开启后，已提交给下游的请求仍可能重放，可能重复内容或重复计费。\n确认请输入 OK：");
@@ -1812,579 +2876,949 @@ function gwControls(mode) {
         return;
       }
     }
-    draft.retry = ri.checked;
-    draft.dirty = true;
+    d.retry = ri.checked;
+    markDirty();
     dz.classList.toggle("on", ri.checked);
   };
-  rl.appendChild(ri);
-  rl.appendChild(el("span", null, "已提交后仍重试（危险）"));
-  dzf.appendChild(rl);
-  applyHint(dzf, rl, ri, "开启后，已经把请求交给下游的失败请求仍会被重放，可能重复内容、重复计费。默认关闭。", mode);
-  dz.appendChild(dzf);
-  dz.classList.toggle("on", draft.retry);
-  wrap.appendChild(dz);
+  dl.appendChild(ri);
+  dl.appendChild(el("span", null, "已提交后仍重试（危险）"));
+  dz.appendChild(dl);
+  dz.appendChild(el("div", "f-hint", "开启后，已交给下游的失败请求仍会被重放，可能重复内容、重复计费。默认关闭。"));
+  sec.appendChild(dz);
 
   const row = el("div", "row");
   const save = el("button", "btn primary", "保存应用");
   save.dataset.dirtyMark = "1";
-  save.title = "把协议、监听、切换预算与故障转移规则写入配置";
   save.onclick = () => saveDraft();
   row.appendChild(save);
   const cancel = el("button", "btn", "取消");
-  cancel.title = "放弃本次修改，恢复到已保存的配置";
-  cancel.onclick = () => cancelDraft();
+  cancel.onclick = () => {
+    d.dirty = false;
+    buildDraft();
+    renderDrawer();
+  };
   row.appendChild(cancel);
-  wrap.appendChild(row);
-  if (mode === "inline") {
-    wrap.appendChild(el("div", "f-hint", "「保存应用」写入协议、监听、切换预算与故障转移规则。"));
-  }
-  return wrap;
-}
+  sec.appendChild(row);
+  sec.appendChild(el("div", "f-hint", "监听地址与端口修改后需重启网关生效；切换规则与预算实时生效。"));
+  body.appendChild(sec);
 
-// 当前显示的卡片背后，画一根指向它所属节点的提示线
-// 提示线元素同样复用，避免每次重建导致目标元素被销毁
-let linkEls = null;
-
-function ensureLinkEls() {
-  if (linkEls) return linkEls;
-  const svg = $("#overlay");
-  const defs = document.createElementNS(SVG_NS, "defs");
-  const marker = document.createElementNS(SVG_NS, "marker");
-  marker.setAttribute("id", "linkArrow");
-  marker.setAttribute("viewBox", "0 0 10 10");
-  marker.setAttribute("refX", "8");
-  marker.setAttribute("refY", "5");
-  marker.setAttribute("markerWidth", "11");
-  marker.setAttribute("markerHeight", "11");
-  marker.setAttribute("orient", "auto-start-reverse");
-  const head = document.createElementNS(SVG_NS, "path");
-  head.setAttribute("d", "M 0 0 L 10 5 L 0 10 z");
-  head.setAttribute("fill", "#1a73e8");
-  head.setAttribute("stroke", "#ffffff");
-  head.setAttribute("stroke-width", "1");
-  marker.appendChild(head);
-  defs.appendChild(marker);
-  const path = document.createElementNS(SVG_NS, "path");
-  path.setAttribute("stroke-width", "1.5");
-  path.setAttribute("stroke-dasharray", "5 4");
-  path.setAttribute("fill", "none");
-  path.setAttribute("marker-end", "url(#linkArrow)");
-  svg.appendChild(defs);
-  svg.appendChild(path);
-  linkEls = { defs, marker, head, path };
-  return linkEls;
-}
-
-function renderLinks() {
-  const L = ensureLinkEls();
-  L.path.style.display = "none";
-  const inline = $("#inline");
-  if (draft && draft.kind === "upstream" && !inline.classList.contains("hidden")) {
-    const pos = nodePos[draft.id];
-    if (pos) {
-      const u = STATE.upstreams.find((x) => x.id === draft.id);
-      drawLink(inline, pos.x, pos.y, draft.isNew ? "#c3c8d0" : healthColor(u), 80, 34);
-    }
-    return;
-  }
-  const box = $("#gwConsole");
-  const gw = nodePos.__gw;
-  if (!draft || draft.kind !== "gw" || !gw || box.classList.contains("hidden")) return;
-  drawLink(box, gw.x, gw.y, "#1a73e8", 80, 32);
-}
-
-// 从卡片中心画一条指向节点中心的虚线，箭头停在节点边框外
-function drawLink(box, tx, ty, color, hw, hh) {
-  const L = ensureLinkEls();
-  const stage = $("#stage");
-  const sb = stage.getBoundingClientRect();
-  const cb = box.getBoundingClientRect();
-  const x1 = cb.left - sb.left + cb.width / 2;
-  const y1 = cb.top - sb.top + cb.height / 2;
-  const t = rectEnterT(x1, y1, tx, ty, tx, ty, hw, hh);
-  const x2 = x1 + (tx - x1) * Math.max(0, t - 0.02);
-  const y2 = y1 + (ty - y1) * Math.max(0, t - 0.02);
-  L.head.setAttribute("fill", color);
-  L.path.setAttribute("d", `M ${x1} ${y1} L ${x2} ${y2}`);
-  L.path.setAttribute("stroke", color);
-  L.path.style.display = "";
-}
-
-// 求从 (x1,y1) 指向 (x2,y2) 的射线进入矩形（中心 cx,cy，半宽 hw，半高 hh）时的参数 t
-function rectEnterT(x1, y1, x2, y2, cx, cy, hw, hh) {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  let tmin = 0;
-  let tmax = 1;
-  const slab = (p, d, lo, hi) => {
-    if (d === 0) return p >= lo && p <= hi;
-    let t1 = (lo - p) / d;
-    let t2 = (hi - p) / d;
-    if (t1 > t2) [t1, t2] = [t2, t1];
-    tmin = Math.max(tmin, t1);
-    tmax = Math.min(tmax, t2);
-    return tmax >= tmin;
-  };
-  if (!slab(x1, dx, cx - hw, cx + hw)) return 1;
-  if (!slab(y1, dy, cy - hh, cy + hh)) return 1;
-  return Math.min(1, Math.max(0, tmin));
-}
-
-function focusGwConsole() {
-  const box = $("#gwConsole");
-  // 抽屉打开时，网关配置在右侧抽屉里；画布上的控制台必须保持隐藏，
-  // 否则会留下一个空壳（蓝框）压在 HA Gateway 节点上，还会挡住点击
-  if (!$("#drawer").classList.contains("hidden")) {
-    box.classList.add("hidden");
-    return;
-  }
-  box.classList.remove("hidden");
-}
-
-function renderDock() {
-  const body = $("#dockBody");
-  const title = $("#dockTitle");
-  body.innerHTML = "";
-  if (!draft) {
-    title.textContent = "管理";
-    const t = el("div", "sec");
-    const h = el("h3", null, "对象属性面板");
-    t.appendChild(h);
-    t.appendChild(
-      el(
-        "p",
-        "hint",
-        "在左侧拓扑图里点任意对象（上游通道 / 网关 / 下游 Key），这里会显示它的编辑；点画布空白处取消选中。"
-      )
-    );
-    body.appendChild(t);
-    const s = STATE.settings;
-
-    // 概览：全部信息只读列出来
-    const gw = el("div", "sec");
-    gw.appendChild(el("h3", null, "网关"));
-    gw.appendChild(el("div", "po-line", `协议　${s.protocol}`));
-    gw.appendChild(el("div", "po-line", `监听　${s.listen_host}:${s.listen_port}`));
-    gw.appendChild(el("div", "po-line", `单请求最大切换　${s.max_switches_per_request}`));
-    gw.appendChild(el("div", "po-line", `最小驻留　${s.min_residency_s} 秒`));
-    gw.appendChild(el("div", "po-line", `提交前预算　${s.precommit_budget_s} 秒`));
-    const on = Object.keys(RULE_LABELS).filter((k) => (s.rules || {})[k]);
-    gw.appendChild(el("div", "po-line", `自动切换　${on.length ? on.map((k) => RULE_LABELS[k]).join("、") : "关闭"}`));
-    gw.appendChild(el("div", "po-line", `已提交后仍重试　${s.retry_after_commit ? "开启（危险）" : "关闭"}`));
-    body.appendChild(gw);
-
-    // 用量统计：来自 SQLite 的历史记录（近 7 天）
-    if (usageCache && usageCache.total) {
-      const t = usageCache.total || {};
-      const us = el("div", "sec");
-      us.appendChild(el("h3", null, `用量（近 ${usageCache.days} 天）`));
-      us.appendChild(el("div", "po-line", `请求数　${t.requests || 0}`));
-      us.appendChild(el("div", "po-line", `输入 token　${t.input_tokens || 0}`));
-      us.appendChild(el("div", "po-line", `输出 token　${t.output_tokens || 0}`));
-      us.appendChild(el("div", "po-line", `合计 token　${t.total_tokens || 0}`));
-      (usageCache.by_upstream || []).forEach((u) => {
-        us.appendChild(
-          el(
-            "div",
-            "po-line",
-            `${u.name || "未命名"}　${u.requests || 0} 次 ｜ ${u.total_tokens || 0} token`
-          )
-        );
-      });
-      body.appendChild(us);
-    }
-
-    const up = el("div", "sec");
-    up.appendChild(el("h3", null, `上游（${STATE.upstreams.length}）`));
-    if (!STATE.upstreams.length) up.appendChild(el("div", "po-line", "还没有上游通道"));
-    STATE.upstreams.forEach((u) => {
-      const row = el("div", "po-card");
-      row.appendChild(el("div", "po-card-t", u.name));
-      row.appendChild(el("div", "po-line", `Provider　${u.provider || "—"}`));
-      row.appendChild(el("div", "po-line", `Base URL　${u.base_url || "—"}`));
-      row.appendChild(el("div", "po-line", `API Key　${u.has_key === false ? "未填写" : "已填写"}`));
-      row.appendChild(el("div", "po-line", `状态　${healthText(u)}`));
-      const ex = isExcluded(u.id);
-      const forced = (STATE.settings || {}).forced_upstream_id === u.id;
-      row.appendChild(
-        el(
-          "div",
-          "po-line",
-          "路由　" + (forced ? "已锁定此通道" : ex ? "已排除（不参与自动路由）" : "参与自动路由")
-        )
-      );
-      up.appendChild(row);
+  // 用量
+  if (usageCache && usageCache.total) {
+    const t = usageCache.total || {};
+    const us = el("div", "sec");
+    us.appendChild(el("h3", null, `用量（近 ${usageCache.days} 天）`));
+    us.appendChild(el("div", "po-line", `请求 ${t.requests || 0} ｜ 入 ${t.input_tokens || 0} ｜ 出 ${t.output_tokens || 0} ｜ 总 ${t.total_tokens || 0} token`));
+    (usageCache.by_upstream || []).forEach((u) => {
+      us.appendChild(el("div", "po-line", `${u.name || "未命名"} · ${u.requests || 0} 次 · ${u.total_tokens || 0} token`));
     });
-    body.appendChild(up);
-
-    const kd = el("div", "sec");
-    kd.appendChild(el("h3", null, `下游 Key（${STATE.keys.length}）`));
-    if (!STATE.keys.length) kd.appendChild(el("div", "po-line", "还没有下游 Key"));
-    STATE.keys.forEach((k) => {
-      const row = el("div", "po-card");
-      row.appendChild(el("div", "po-card-t", k.label));
-      row.appendChild(el("div", "po-line mono", k.key));
-      kd.appendChild(row);
-    });
-    body.appendChild(kd);
-    return;
-  }
-  if (draft.kind === "upstream") {
-    title.textContent = draft.isNew ? "新增上游" : "上游通道";
-    const sec = el("div", "sec");
-    const u = STATE.upstreams.find((x) => x.id === draft.id);
-    const h = el("h3", null, draft.isNew ? "新增上游通道" : u ? u.name : "上游通道");
-    if (draft.dirty) h.appendChild(el("small", null, "（未保存）"));
-    sec.appendChild(h);
-    sec.appendChild(
-      el(
-        "div",
-        "hint",
-        draft.isNew
-          ? "填好接入参数后点「添加」，新通道会立刻纳入自动切换候选。"
-          : "这条上游的接入参数，改动后点「保存」生效。"
-      )
-    );
-    const f = el("div", "form");
-    f.appendChild(nameField(draft, "inline"));
-    const provBlock = fieldBlock("Provider", "provider", draft.fields.provider, { hint: HINTS.up_provider, mode: "inline" });
-    f.appendChild(provBlock);
-    f.appendChild(fieldBlock("Base URL", "base_url", draft.fields.base_url, { hint: HINTS.up_base, mode: "inline" }));
-    autoFillProvider(f, provBlock, draft);
-    f.appendChild(
-      fieldBlock("API Key", "api_key", draft.fields.api_key, {
-        type: "password",
-        placeholder: "留空则不修改",
-        hint: HINTS.up_key,
-        mode: "inline",
-      })
-    );
-    f.appendChild(modelField(draft, { mode: "inline" }));
-    sec.appendChild(f);
-    const row = el("div", "row");
-    const save = el("button", "btn primary", draft.isNew ? "添加" : "保存");
-    save.title = draft.isNew ? "创建这条上游通道" : "把改动写回这条上游通道";
-    save.onclick = () => saveDraft();
-    row.appendChild(save);
-    if (!draft.isNew) {
-      const del = el("button", "btn danger", "删除");
-      del.title = "移除这条上游通道";
-      del.onclick = () => deleteUpstream(draft.id);
-      row.appendChild(del);
-    }
-    sec.appendChild(row);
-    sec.appendChild(
-      el(
-        "div",
-        "f-hint",
-        "「保存」写回这条上游的接入参数；「探测」发一次实际请求检查连通性与凭据；「删除」移除这条通道。"
-      )
-    );
-    body.appendChild(sec);
-    return;
-  }
-  if (draft.kind === "key") {
-    title.textContent = "下游 Key";
-    const k = STATE.keys.find((x) => x.id === draft.id);
-    const sec = el("div", "sec");
-    sec.appendChild(el("h3", null, "下游 Key"));
-    if (k) {
-      sec.appendChild(keyNameField(k));
-      sec.appendChild(el("div", "po-key", k.key));
-      sec.appendChild(el("div", "f-hint", "这把 Key 是下游（Codex）用来调用网关的凭证，等同于一把单独发放的入口密码。"));
-    }
-    const row = el("div", "row");
-    const cp = el("button", "btn", "复制");
-    cp.title = "复制这把 Key，填进 Codex 的配置里";
-    cp.onclick = () => {
-      if (!k) return;
-      navigator.clipboard.writeText(k.key).catch(() => {});
-      cp.textContent = "已复制";
-      setTimeout(() => (cp.textContent = "复制"), 1200);
-      toast("已复制这把 Key");
-    };
-    row.appendChild(cp);
-    const del = el("button", "btn danger", "删除");
-    del.title = "删除这把 Key，持有它的下游会立刻失效";
-    del.onclick = () => deleteKey(k);
-    row.appendChild(del);
-    sec.appendChild(row);
-    sec.appendChild(el("div", "f-hint", "「复制」把这把 Key 复制到剪贴板；「删除」会立即让使用它的下游无法访问网关。"));
-    body.appendChild(sec);
-    return;
-  }
-  if (draft.kind === "gw") {
-    title.textContent = "网关";
-    const s = STATE.settings;
-    const sec = el("div", "sec");
-    const h = el("h3", null, "网关");
-    if (draft.dirty) h.appendChild(el("small", null, "（未保存）"));
-    sec.appendChild(h);
-    const drawerOpen = !$("#drawer").classList.contains("hidden");
-    if (drawerOpen) {
-      // 抽屉里直接给出完整配置，画布左侧不再出现控制台
-      sec.appendChild(gwControls("inline"));
-    } else {
-      sec.appendChild(el("div", "po-line", `协议　${s.protocol}`));
-      sec.appendChild(el("div", "po-line", `监听　${s.listen_host}:${s.listen_port}`));
-      sec.appendChild(el("div", "po-line", `上游　${STATE.upstreams.length} 条`));
-      const row = el("div", "row");
-      const open = el("button", "btn primary", "在画布中打开网关控制台");
-      open.onclick = () => focusGwConsole();
-      row.appendChild(open);
-      sec.appendChild(row);
-    }
-    body.appendChild(sec);
+    body.appendChild(us);
   }
 }
 
-// ---------- 动作 ----------
+// ---------- 日志与事件 ----------
 
-async function saveDraft() {
-  if (!draft) return true;
-  if (draft.kind === "upstream") {
-    const proto = (STATE.settings || {}).protocol || "openai-responses";
-    const norm = normalizeBaseUrl(draft.fields.base_url, proto);
-    const body = {
-      name: (draft.fields.name || "").trim() || draft.defaultName || "",
-      provider: (draft.fields.provider || "").trim() || providerFromBaseUrl(norm.url),
-      base_url: norm.url,
-      model: (draft.fields.model || "").trim(),
-    };
-    if (norm.note) toast("Base URL 已自动纠正：" + norm.note, "warn");
-    if (draft.fields.api_key) body.api_key = draft.fields.api_key;
-    if (!body.name || !body.base_url) {
-      toast("名称与 Base URL 必填", "warn");
-      return false;
-    }
-    if (draft.isNew) {
-      await api("/api/upstreams", { method: "POST", headers: jsonH(), body: JSON.stringify(body) });
-      selected = null;
-      draft = null;
-    } else {
-      await api("/api/upstreams/" + draft.id, { method: "PUT", headers: jsonH(), body: JSON.stringify(body) });
-      draft.dirty = false;
-    }
-  } else if (draft.kind === "gw") {
-    await api("/api/settings", {
-      method: "PUT",
-      headers: jsonH(),
-      body: JSON.stringify({
-        protocol: draft.fields.protocol,
-        listen_host: draft.fields.listen_host,
-        listen_port: Number(draft.fields.listen_port),
-        max_switches_per_request: Number(draft.fields.max_switches_per_request),
-        max_switches_per_minute: Number(draft.fields.max_switches_per_minute),
-        min_residency_s: Number(draft.fields.min_residency_s),
-        precommit_budget_s: Number(draft.fields.precommit_budget_s),
-      }),
-    });
-    await api("/api/rules", {
-      method: "PUT",
-      headers: jsonH(),
-      body: JSON.stringify({ rules: draft.rules, retry_after_commit: draft.retry }),
-    });
-    draft.dirty = false;
-  }
-  await loadState();
-  return true;
-}
-
-async function newUpstream() {
-  if (!(await guard())) return;
-  selected = { kind: "upstream", id: "__new__" };
-  const idx = STATE.upstreams.length;
-  const defName = slotName(idx);
-  draft = {
-    kind: "upstream",
-    id: "__new__",
-    isNew: true,
-    defaultName: defName,
-    fields: { name: defName, provider: "", base_url: "", api_key: "", model: "" },
-    models: [],
-    dirty: false,
-  };
-  renderTopology();
-  renderPanels();
-}
-
-async function deleteUpstream(id) {
-  if (!id || id === "__new__") return;
-  await api("/api/upstreams/" + id, { method: "DELETE" });
-  selected = null;
-  draft = null;
-  await loadState();
-  renderPanels();
-}
-
-async function probeUpstream(id, modelArg) {
-  const res = await api("/api/upstreams/" + id + "/probe", {
-    method: "POST",
-    headers: jsonH(),
-    body: JSON.stringify({ model: modelArg || (draft && draft.fields.model) || "" }),
+function upstreamColorMap() {
+  const map = new Map();
+  (STATE.upstreams || []).forEach((u, i) => {
+    if (u.name && !map.has(u.name)) map.set(u.name, CHANNEL_COLORS[i % CHANNEL_COLORS.length]);
   });
-  const detail = `HTTP ${res.status} · ${res.ms}ms`;
-  const up = (STATE.upstreams || []).find((x) => x.id === id);
-  const who = up ? up.name : id;
-  pushLog(
-    res.status >= 200 && res.status < 300 ? "info" : "warn",
-    `探测上游 ${who}：${detail} ${res.body || ""}`
-  );
-  toast("探测完成 " + detail, res.status >= 200 && res.status < 300 ? "" : "warn");
+  return map;
 }
 
-async function deleteKey(k) {
-  if (!k) return;
-  await api("/api/keys/" + k.id, { method: "DELETE" });
-  selected = null;
-  draft = null;
-  await loadState();
-  renderPanels();
+function appendHighlighted(parent, text) {
+  const map = upstreamColorMap();
+  if (!map.size || !text) {
+    parent.appendChild(document.createTextNode(text || ""));
+    return;
+  }
+  const names = [...map.keys()].sort((a, b) => b.length - a.length);
+  let rest = text;
+  let guard = 0;
+  while (rest && guard++ < 100) {
+    let hit = null;
+    let hitIdx = -1;
+    for (const n of names) {
+      const i = rest.indexOf(n);
+      if (i >= 0 && (hitIdx < 0 || i < hitIdx)) {
+        hit = n;
+        hitIdx = i;
+      }
+    }
+    if (hitIdx < 0) {
+      parent.appendChild(document.createTextNode(rest));
+      break;
+    }
+    if (hitIdx > 0) parent.appendChild(document.createTextNode(rest.slice(0, hitIdx)));
+    const s = el("span", "ch-tag", hit);
+    s.style.color = map.get(hit);
+    parent.appendChild(s);
+    rest = rest.slice(hitIdx + hit.length);
+  }
 }
 
-async function newKey() {
-  if (!(await guard())) return;
-  const res = await api("/api/keys", { method: "POST", headers: jsonH(), body: JSON.stringify({ label: "client" }) });
-  try {
-    await navigator.clipboard.writeText(res.key);
-  } catch (e) {}
-  toast("已生成并复制：" + res.key);
-  await loadState();
+const PROTO_SHORT = { "openai-responses": "responses", "openai-chat": "chat", anthropic: "anthropic" };
+
+function addLogLine(e) {
+  const body = $("#logBody");
+  const line = el("div");
+  line.dataset.proto = e.protocol || "";
+  if (logFilter !== "all" && e.protocol !== logFilter) line.classList.add("hidden-line");
+  line.appendChild(el("span", "ts", "[" + fmtTs(e.ts) + "] "));
+  if (e.protocol && PCOLOR[e.protocol]) {
+    const tag = el("span", "ltag", `[${PROTO_SHORT[e.protocol] || e.protocol}] `);
+    tag.style.color = PCOLOR[e.protocol];
+    line.appendChild(tag);
+  }
+  const msg = el("span", e.level === "error" ? "error" : e.level);
+  msg.appendChild(document.createTextNode((e.level || "info").toUpperCase().padEnd(5) + " "));
+  appendHighlighted(msg, e.message || "");
+  line.appendChild(msg);
+  body.appendChild(line);
+  while (body.childElementCount > 600) body.removeChild(body.firstElementChild);
 }
 
-// ---------- 抽屉 ----------
-
-function openDrawer() {
-  $("#drawer").classList.remove("hidden");
-  // 面板已经打开 -> 箭头朝右，点它表示"收起到右边"
-  $("#toggleDrawer").textContent = "▶";
-  $("#toggleDrawer").title = "收起管理面板";
-  renderTopology();
-  renderPanels();
+function pushLog(level, message, proto) {
+  addLogLine({ ts: Date.now() / 1000, level, message, protocol: proto && PROTOCOLS.includes(proto) ? proto : "" });
+  toBottom();
 }
-
-function closeDrawer() {
-  $("#drawer").classList.add("hidden");
-  // 面板已收起 -> 箭头朝左，点它表示"把面板拉出来"
-  $("#toggleDrawer").textContent = "◀";
-  $("#toggleDrawer").title = "管理面板";
-  renderTopology();
-  renderPanels();
+function toBottom() {
+  const body = $("#logBody");
+  if ($("#logFollow").checked) body.scrollTop = body.scrollHeight;
 }
-
-// ---------- 日志 ----------
 
 async function loadEvents() {
   if (document.hidden || eventsLoading) return;
   eventsLoading = true;
   try {
     const evs = await api("/api/events?limit=200");
-    const body = $("#logBody");
-    let routed = null;
+    let added = false;
+    let activeChanged = false;
     evs.forEach((e) => {
-      if (e.kind === "route_active") routed = e.detail;
-      if (e.ts * 1000 <= logSeen) return;
-      logSeen = e.ts * 1000;
-      const line = el("div");
-      line.appendChild(el("span", "ts", "[" + fmtTs(e.ts) + "] "));
-      const msg = el("span", e.level);
-      msg.appendChild(document.createTextNode(e.level.toUpperCase().padEnd(5) + " "));
-      msg.appendChild(highlightChannels(e.message, e.detail));
-      line.appendChild(msg);
-      body.appendChild(line);
+      const eid = Number(e.id || 0);
+      if (eid) {
+        if (eid <= lastEventId) return;
+        lastEventId = eid;
+        if (e.ts * 1000 > logSeen) logSeen = e.ts * 1000;
+      } else {
+        if (e.ts * 1000 <= logSeen) return;
+        logSeen = e.ts * 1000;
+      }
+      if (e.kind === "route_active" && e.protocol && e.detail) {
+        setActive(e.protocol, e.detail, undefined);
+        flow.clearBad("up:" + e.protocol + ":" + e.detail);
+        activeChanged = true;
+      }
+      if (e.kind === "switch") recentSwitchTs.push(e.ts);
+      addLogLine(e);
+      added = true;
     });
-    trimLog();
-    if ($("#logFollow").checked) body.scrollTop = body.scrollHeight;
-    if (routed) applyActiveUpstream(routed);
+    if (added) {
+      toBottom();
+      renderHud();
+    } else if (activeChanged) {
+      renderHud();
+    }
   } catch (e) {
-    // 下一次轮询继续尝试。
+    // 下次轮询重试
   } finally {
     eventsLoading = false;
   }
 }
 
-function fmtTs(ts) {
-  const d = new Date(ts * 1000);
-  const p = (n, w = 2) => String(n).padStart(w, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+// ---------- 流动引擎 ----------
+
+function ensureFlowLayers() {
+  const wires = $("#wires");
+  let streamLayer = wires.querySelector("g.stream-layer");
+  let dotLayer = wires.querySelector("g.dot-layer");
+  if (!streamLayer) {
+    streamLayer = svgEl("g", "stream-layer");
+    wires.appendChild(streamLayer);
+  }
+  if (!dotLayer) {
+    dotLayer = svgEl("g", "dot-layer");
+    wires.appendChild(dotLayer);
+  }
+  // 始终保持在基础线之后
+  if (wires.lastElementChild !== dotLayer) {
+    wires.appendChild(streamLayer);
+    wires.appendChild(dotLayer);
+  }
 }
 
-// ---------- 事件绑定 ----------
+const flow = (() => {
+  const REQ_SIZE = 3;
+  const RET_SIZE = 5.5;
+  const SPEED = 110;
+  const MAX_PER_EDGE_REQ = 2;
+  const MAX_PER_EDGE_RET = 3;
+  const MAX_TOTAL_DOTS = 24;
+  const MIN_GAP = 36;
+  const MAX_PULSES_PER_SEC = 3;
+  let dots = [];
+  let pulses = [];
+  let pulseTs = [];
+  const streams = new Map(); // edgeId -> {halo, core, count, leaveTimer}
+  const badEdges = new Set(); // 失败后转虚线压暗，直到该通道成功恢复
+  const badTimers = new Map();
+  let reqTargets = new Map();
+  let lastMetrics = null;
+  let rafId = 0;
+  let lastT = null;
+  let enabled = true;
+  let speedMul = 1;
+  const motionQuery = window.matchMedia
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : { matches: false, addEventListener() {} };
 
-$("#toggleDrawer").onclick = async () => {
-  const d = $("#drawer");
-  if (d.classList.contains("hidden")) openDrawer();
-  else {
-    if (!(await guard())) return;
-    closeDrawer();
+  function allowed() {
+    return enabled && !motionQuery.matches && !document.hidden;
   }
-};
+  function dotLayer() {
+    return $("#wires").querySelector("g.dot-layer");
+  }
+  function streamLayer() {
+    return $("#wires").querySelector("g.stream-layer");
+  }
+
+  function edgeById(id) {
+    return edgeMap.get(id);
+  }
+
+  function syncStreamsFromLast() {
+    if (lastMetrics) sync(lastMetrics);
+  }
+
+  function setStreamCount(edgeId, count) {
+    let edge = edgeById(edgeId);
+    let rec = streams.get(edgeId);
+    if (rec && rec.leaveTimer) {
+      clearTimeout(rec.leaveTimer);
+      rec.leaveTimer = 0;
+    }
+    if (!edge || !edge.enabled) {
+      if (rec) {
+        rec.halo.remove();
+        rec.core.remove();
+        streams.delete(edgeId);
+      }
+      return;
+    }
+    if (!count) {
+      if (!rec || rec.count === 0) return;
+      rec.count = 0;
+      // 流带退场 240ms 收束
+      rec.halo.classList.add("leaving");
+      rec.core.classList.add("leaving");
+      rec.leaveTimer = setTimeout(() => {
+        const cur = streams.get(edgeId);
+        if (!cur || cur.count !== 0) return;
+        cur.halo.remove();
+        cur.core.remove();
+        streams.delete(edgeId);
+      }, 240);
+      return;
+    }
+    if (!rec) {
+      const layer = streamLayer();
+      if (!layer) return;
+      const halo = svgEl("path", "stream-halo");
+      const core = svgEl("path", "stream-core");
+      const col = edge.color || PCOLOR[edge.protocol];
+      halo.style.setProperty("--pc", col);
+      core.style.setProperty("--pc", col);
+      halo.dataset.edge = edgeId;
+      core.dataset.edge = edgeId;
+      layer.appendChild(halo);
+      layer.appendChild(core);
+      rec = { halo, core, count: 0, leaveTimer: 0 };
+      streams.set(edgeId, rec);
+    }
+    rec.halo.classList.remove("leaving");
+    rec.core.classList.remove("leaving");
+    const col = edge.color || PCOLOR[edge.protocol];
+    rec.halo.style.setProperty("--pc", col);
+    rec.core.style.setProperty("--pc", col);
+    rec.halo.dataset.edge = edgeId;
+    rec.core.dataset.edge = edgeId;
+    rec.halo.setAttribute("d", edge.d);
+    rec.core.setAttribute("d", edge.d);
+    rec.count = count;
+    rec.halo.style.opacity = String(Math.min(0.5, 0.16 + count * 0.08));
+    rec.core.style.opacity = String(Math.min(1, 0.72 + count * 0.08));
+    rec.core.style.strokeWidth = String(Math.min(4.2, 2.4 + count * 0.4));
+  }
+
+  function pointAt(edge, dist) {
+    const p = edge.path;
+    if (!p) return null;
+    let len = 0;
+    try {
+      len = p.getTotalLength();
+    } catch (e) {
+      return null;
+    }
+    if (!len || !isFinite(len)) return null;
+    const d = Math.max(0, Math.min(len, dist));
+    try {
+      return p.getPointAtLength(d);
+    } catch (e) {
+      return null;
+    }
+  }
+  function pathLen(edge) {
+    try {
+      return edge.path && edge.path.getTotalLength ? edge.path.getTotalLength() : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function makeDot(cls, edge) {
+    const node = svgEl("circle", cls);
+    node.setAttribute("r", String(cls === "dot-req" ? REQ_SIZE : RET_SIZE));
+    node.style.setProperty("--pc", edge.color || PCOLOR[edge.protocol]);
+    node.dataset.edge = edge.id;
+    const layer = dotLayer();
+    if (!layer) return null;
+    layer.appendChild(node);
+    return node;
+  }
+
+  function spawnDot(edgeId, kind, chain) {
+    if (!allowed()) return null;
+    if (dots.length >= MAX_TOTAL_DOTS) return null;
+    const edge = edgeById(edgeId);
+    if (!edge || !edge.path || !edge.enabled) return null;
+    if (kind === "ret" && countDots(edgeId, "ret") >= MAX_PER_EDGE_RET) return null;
+    const len = pathLen(edge);
+    if (!len) return null;
+    const startDist = kind === "req" ? len - 6 : 2;
+    // 同线最小间距 36px，避免光点叠在一起
+    if (
+      dots.some(
+        (d) =>
+          d.state === "active" &&
+          d.edgeId === edgeId &&
+          d.kind === kind &&
+          Math.abs(d.dist - startDist) < MIN_GAP
+      )
+    ) {
+      return null;
+    }
+    const node = makeDot(kind === "req" ? "dot-req" : "dot-ret", edge);
+    if (!node) return null;
+    const d = {
+      node,
+      kind,
+      edgeId,
+      edge,
+      len,
+      dist: startDist,
+      speed: (kind === "req" ? SPEED * 0.9 : SPEED) * speedMul,
+      state: "active",
+      fade: 0,
+      chain: chain ? chain.slice() : null,
+    };
+    dots.push(d);
+    ensureRun();
+    return d;
+  }
+
+  function spawnReturnChain(proto, upstreamId, keyId) {
+    const upId = `up:${proto}:${upstreamId}`;
+    const downId = keyId ? `down:${proto}:${keyId}` : "";
+    if (!edgeById(upId)) return;
+    spawnDot(upId, "ret", downId && edgeById(downId) ? [downId] : null);
+  }
+
+  function countDots(edgeId, kind) {
+    return dots.filter((d) => d.state === "active" && d.edgeId === edgeId && d.kind === kind).length;
+  }
+
+  function sync(metrics) {
+    lastMetrics = metrics || null;
+    if (!lastMetrics) return;
+    if (!allowed()) return;
+    const upM = lastMetrics.upstreams || {};
+    const cp = lastMetrics.clients_proto || {};
+    reqTargets = new Map();
+    edgeMap.forEach((e) => {
+      if (e.kind === "up") {
+        const u = upM[e.owner] || {};
+        const req = Math.min(MAX_PER_EDGE_REQ, Math.round(u.inflight || 0));
+        reqTargets.set(e.id, req);
+        setStreamCount(e.id, Math.min(4, Math.round(u.streaming || 0)));
+      } else {
+        const c = (cp[e.protocol] || {})[e.owner] || {};
+        const req = Math.min(MAX_PER_EDGE_REQ, Math.round(c.waiting || 0));
+        reqTargets.set(e.id, req);
+        setStreamCount(e.id, Math.min(4, Math.round(c.streaming || 0)));
+      }
+    });
+    // 清理已不存在的边流带
+    for (const id of [...streams.keys()]) {
+      if (!edgeMap.has(id)) setStreamCount(id, 0);
+    }
+    // 请求点：不足补，超出淡出
+    reqTargets.forEach((target, edgeId) => {
+      const have = countDots(edgeId, "req");
+      if (have < target) {
+        for (let i = have; i < target; i++) spawnDot(edgeId, "req");
+      } else if (have > target) {
+        const extra = dots.filter((d) => d.state === "active" && d.edgeId === edgeId && d.kind === "req");
+        extra.slice(0, have - target).forEach((d) => {
+          d.state = "fading";
+          d.fade = 0;
+        });
+      }
+    });
+    ensureRun();
+  }
+
+  function pulse(edgeId, kind, atEnd) {
+    if (!allowed()) return;
+    const edge = edgeById(edgeId);
+    if (!edge) return;
+    // 全图闪烁预算：不高于 3 次/秒
+    const now = Date.now();
+    pulseTs = pulseTs.filter((t) => now - t < 1000);
+    if (pulseTs.length >= MAX_PULSES_PER_SEC) return;
+    pulseTs.push(now);
+    const len = pathLen(edge);
+    const pt = pointAt(edge, atEnd ? len : 0);
+    if (!pt) return;
+    const node = svgEl("circle", kind === "cancel" ? "pulse-cancel" : "pulse-fail");
+    node.setAttribute("cx", String(pt.x));
+    node.setAttribute("cy", String(pt.y));
+    node.setAttribute("r", "6");
+    node.setAttribute("opacity", "0.9");
+    const layer = dotLayer();
+    if (!layer) return;
+    layer.appendChild(node);
+    pulses.push({ node, elapsed: 0, r0: 6 });
+    ensureRun();
+  }
+
+  // 失败线：脉冲后 200ms 转虚线压暗，并保持到该通道成功恢复
+  function markBad(edgeId) {
+    const edge = edgeById(edgeId);
+    if (!edge || !edge.path) return;
+    badEdges.add(edgeId);
+    edge.bad = true;
+    edge.path.setAttribute("class", wireClass(edge) + " flash");
+    clearTimeout(badTimers.get(edgeId));
+    badTimers.set(
+      edgeId,
+      setTimeout(() => {
+        const cur = edgeById(edgeId);
+        if (cur) cur.path.setAttribute("class", wireClass(cur));
+      }, 200)
+    );
+  }
+  function clearBad(edgeId) {
+    if (!edgeId) return;
+    badEdges.delete(edgeId);
+    clearTimeout(badTimers.get(edgeId));
+    badTimers.delete(edgeId);
+    const cur = edgeById(edgeId);
+    if (cur) {
+      cur.bad = false;
+      cur.path.setAttribute("class", wireClass(cur));
+    }
+  }
+
+  function reasonText(e) {
+    const nm = upNameOf(e.upstream);
+    const r = String(e.reason || "");
+    if (e.kind === "fail") {
+      if (r.startsWith("http_")) {
+        const code = r.slice(5);
+        return { text: `${code} · ${nm || "上游"} 失败`, cls: "warn" };
+      }
+      if (r === "no_upstream") return { text: "无可用上游 · 502", cls: "bad" };
+      if (r === "all_upstreams_failed") return { text: "全池不可用 · 502", cls: "bad" };
+      if (r === "route") return { text: "未找到路由 · 404", cls: "warn" };
+      if (r === "precommit_timeout") return { text: `首包超时 · ${nm || "上游"}`, cls: "warn" };
+      if (r === "connect_fail") return { text: `连接失败 · ${nm || "上游"}`, cls: "warn" };
+      return { text: `失败 · ${nm || "上游"}`, cls: "warn" };
+    }
+    if (e.kind === "switch") {
+      const codeMap = {
+        upstream_429: "429",
+        upstream_5xx: "5xx",
+        upstream_4xx: "4xx",
+        model_not_found: "无此模型",
+        upstream_error: "失败",
+        upstream_unavailable: "失败",
+      };
+      const code = r.startsWith("http_")
+        ? r.slice(5)
+        : r === "precommit_timeout"
+        ? "超时"
+        : r === "connect_fail"
+        ? "连接失败"
+        : r === "precommit_read_fail"
+        ? "读首包失败"
+        : codeMap[r] || r;
+      const target = upNameOf(e.to) || "下一通道";
+      const sec = e.ms != null ? ` · ${(Number(e.ms) / 1000).toFixed(2)}s` : "";
+      return { text: `${code} → 切至 ${target}${sec}`, cls: "warn" };
+    }
+    if (e.kind === "cancel") return { text: "客户端取消 · 收束", cls: "warn" };
+    return null;
+  }
+
+  function events(evs) {
+    (evs || []).forEach((e) => {
+      const proto = e.protocol || "";
+      if (!PROTOCOLS.includes(proto)) return;
+      // 更新「当前命中」（上游口 / 下游口分别按事件携带）
+      if (e.upstream) setActive(proto, e.upstream, e.client !== undefined ? e.client : undefined);
+      else if (e.client) setActive(proto, undefined, e.client);
+      const upEdge = e.upstream ? `up:${proto}:${e.upstream}` : "";
+      const downEdge = e.client ? `down:${proto}:${e.client}` : "";
+      if (e.kind === "fail") {
+        if (upEdge) {
+          pulse(upEdge, "fail", false); // 失败只打上游口（路径起点）
+          markBad(upEdge);
+        }
+        const t = reasonText(e);
+        if (t) annotate(proto, t.text, t.cls);
+      } else if (e.kind === "switch") {
+        if (e.upstream) {
+          const prev = switchCountByUp[e.upstream];
+          const n = prev && Date.now() - prev.ts < 300000 ? prev.n + 1 : 1;
+          switchCountByUp[e.upstream] = { n, ts: Date.now() };
+        }
+        const t = reasonText(e);
+        if (t) annotate(proto, t.text, "warn");
+      } else if (e.kind === "cancel") {
+        if (downEdge) pulse(downEdge, "cancel", true); // 取消只打 key 口（路径终点）
+        const t = reasonText(e);
+        if (t) annotate(proto, t.text, "warn");
+      } else if (e.kind === "done") {
+        if (upEdge) clearBad(upEdge);
+        // 非流式完成：亮回传光点沿上游→闸室→key 口走一次
+        if (e.reason === "response" && upEdge) spawnReturnChain(proto, e.upstream, e.client);
+        if (e.reason === "response") {
+          const ms = e.ms != null ? `${Math.round(Number(e.ms))}ms` : "完成";
+          flowNote(proto, `POST ${PPATH[proto]} · ${ms}`, "info");
+        }
+      } else if (e.kind === "stream") {
+        if (upEdge) clearBad(upEdge);
+        flowNote(proto, `POST ${PPATH[proto]} · 流式回传`, "info");
+      }
+    });
+  }
+
+  function tick(now) {
+    rafId = 0;
+    if (!allowed()) return;
+    if (lastT === null) lastT = now;
+    const dt = Math.min(50, now - lastT);
+    lastT = now;
+    let active = false;
+
+    for (let i = dots.length - 1; i >= 0; i--) {
+      const d = dots[i];
+      const edge = edgeById(d.edgeId);
+      if (!edge || !edge.enabled || !edge.path) {
+        d.node.remove();
+        dots.splice(i, 1);
+        continue;
+      }
+      if (d.state === "active") {
+        active = true;
+        d.edge = edge;
+        if (d.kind === "req") {
+          d.dist -= (d.speed * dt) / 1000;
+          if (d.dist <= 2) {
+            if (d.chain && d.chain.length) {
+              const nextId = d.chain.shift();
+              const nextEdge = edgeById(nextId);
+              if (nextEdge && nextEdge.enabled && nextEdge.path) {
+                d.edgeId = nextId;
+                d.edge = nextEdge;
+                d.len = pathLen(nextEdge);
+                d.dist = d.len - 6;
+                const pt0 = pointAt(d.edge, d.dist);
+                if (pt0) {
+                  d.node.setAttribute("cx", String(pt0.x));
+                  d.node.setAttribute("cy", String(pt0.y));
+                }
+                continue;
+              }
+            }
+            d.node.remove();
+            dots.splice(i, 1);
+            continue;
+          }
+        } else {
+          d.dist += (d.speed * dt) / 1000;
+          if (d.dist >= d.len - 2) {
+            if (d.chain && d.chain.length) {
+              const nextId = d.chain.shift();
+              const nextEdge = edgeById(nextId);
+              if (nextEdge && nextEdge.enabled && nextEdge.path) {
+                d.edgeId = nextId;
+                d.edge = nextEdge;
+                d.len = pathLen(nextEdge);
+                d.dist = 2;
+                continue;
+              }
+            }
+            d.state = "fading";
+            d.fade = 0;
+          }
+        }
+        const pt = pointAt(d.edge, d.dist);
+        if (pt) {
+          d.node.setAttribute("cx", String(pt.x));
+          d.node.setAttribute("cy", String(pt.y));
+        }
+      } else if (d.state === "fading") {
+        active = true;
+        d.fade += dt;
+        const p = Math.min(1, d.fade / 120);
+        d.node.setAttribute("opacity", String(0.95 * (1 - p)));
+        if (p >= 1) {
+          d.node.remove();
+          dots.splice(i, 1);
+        }
+      }
+    }
+
+    for (let i = pulses.length - 1; i >= 0; i--) {
+      const pu = pulses[i];
+      active = true;
+      pu.elapsed += dt;
+      const p = Math.min(1, pu.elapsed / 350);
+      pu.node.setAttribute("r", String(pu.r0 * (1 + p * 1.6)));
+      pu.node.setAttribute("opacity", String(0.9 * (1 - p)));
+      if (p >= 1) {
+        pu.node.remove();
+        pulses.splice(i, 1);
+      }
+    }
+
+    if (active) {
+      rafId = requestAnimationFrame(tick);
+    } else {
+      lastT = null;
+    }
+  }
+
+  function ensureRun() {
+    if (!allowed()) return;
+    if (!rafId) {
+      lastT = null;
+      rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  function stopDynamics() {
+    dots.forEach((d) => d.node.remove());
+    dots = [];
+    pulses.forEach((p) => p.node.remove());
+    pulses = [];
+    streams.forEach((rec) => {
+      clearTimeout(rec.leaveTimer);
+      rec.halo.remove();
+      rec.core.remove();
+    });
+    streams.clear();
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = 0;
+    lastT = null;
+  }
+
+  function setEnabled(on) {
+    enabled = !!on;
+    if (!enabled) {
+      stopDynamics();
+    } else {
+      syncStreamsFromLast();
+      ensureRun();
+    }
+  }
+
+  // 系统 prefers-reduced-motion 或页面显隐切换时同步动效运行状态
+  function refreshMotion() {
+    if (!allowed()) {
+      stopDynamics();
+    } else {
+      syncStreamsFromLast();
+      ensureRun();
+    }
+  }
+
+  if (motionQuery.addEventListener) {
+    motionQuery.addEventListener("change", () => refreshMotion());
+  }
+
+  function setSpeed(v) {
+    speedMul = Math.max(0.25, Math.min(3, Number(v) || 1));
+    dots.forEach((d) => {
+      d.speed = (d.kind === "req" ? SPEED * 0.9 : SPEED) * speedMul;
+    });
+  }
+
+  // 无指标/无流量时的装饰兜底：先选协议泳道，再选可用通道与允许的 key，沿完整路径播放一次
+  function idleDecor() {
+    if (!allowed() || document.hidden) return;
+    if (dots.length || pulses.length) return;
+    const m = lastMetrics || {};
+    const gw = m.gateway || {};
+    if ((gw.inflight || 0) > 0) return;
+    const ep = enabledProtocols();
+    if (!ep.length) return;
+    const proto = ep[Math.floor(Math.random() * ep.length)];
+    const ups = upstreamsOf(proto).filter((u) => u.enabled && u.health !== "down");
+    const keys = keysOf(proto);
+    if (!ups.length || !keys.length) return;
+    const up = ups[Math.floor(Math.random() * ups.length)];
+    const k = keys[Math.floor(Math.random() * keys.length)];
+    const upEdge = `up:${proto}:${up.id}`;
+    const downEdge = `down:${proto}:${k.id}`;
+    if (!edgeById(upEdge) || !edgeById(downEdge)) return;
+    if (spawnDot(downEdge, "req", [upEdge])) {
+      setTimeout(() => {
+        if (allowed() && !document.hidden) spawnReturnChain(proto, up.id, k.id);
+      }, 1100);
+    }
+  }
+  setInterval(idleDecor, 4200);
+
+  return {
+    sync,
+    events,
+    syncStreamsFromLast,
+    setEnabled,
+    refreshMotion,
+    setSpeed,
+    annotate,
+    ensureRun,
+    clearBad,
+    badEdges,
+  };
+})();
+
+async function loadFlow() {
+  if (flowLoading || document.hidden) return;
+  flowLoading = true;
+  try {
+    const res = await api("/api/flow?since=" + flowSeen);
+    STATE.metrics = res.metrics;
+    const lastSeq = Number(res.last_seq) || 0;
+    if (lastSeq < flowSeen) {
+      flowSeen = 0;
+      flowReady = false;
+    }
+    if (flowReady) flow.events(res.events);
+    flowSeen = Math.max(flowSeen, lastSeq);
+    flowReady = true;
+    flow.sync(res.metrics);
+    renderHud();
+  } catch (e) {
+    // 保持游标，下次继续
+  } finally {
+    flowLoading = false;
+  }
+}
+
+// 页面从隐藏切回时：静默推进事件游标，不补播积压的动效
+async function catchUpFlowSilently() {
+  try {
+    const res = await api("/api/flow?since=0");
+    flowSeen = Math.max(flowSeen, Number(res.last_seq) || 0);
+    STATE.metrics = res.metrics;
+    flowReady = true;
+    flow.sync(res.metrics);
+    renderHud();
+  } catch (e) {
+    flowReady = true;
+  }
+}
+
+// ---------- 启动与绑定 ----------
+
+let flowSeen = 0;
+let flowReady = false;
+let flowLoading = false;
+
+function applyAnimSpeed(v) {
+  const mul = Math.max(0.25, Math.min(3, Number(v) || 1));
+  document.documentElement.style.setProperty("--anim-speed", String(mul));
+  flow.setSpeed(mul);
+}
+function applyAnim(on) {
+  document.body.classList.toggle("anim-off", !on);
+  flow.setEnabled(on);
+}
+
+$("#openGlobal").onclick = () => selectObject("global", "global");
+$("#refresh").onclick = () => loadState();
 $("#closeDrawer").onclick = async () => {
   if (!(await guard())) return;
   closeDrawer();
 };
-$("#refresh").onclick = loadState;
-$("#routeMode").onclick = () => {
-  const s = STATE.settings || {};
-  if (s.forced_upstream_id) {
-    setForcedUpstream("");
-  } else if ((s.excluded_upstream_ids || []).length) {
-    setExcluded([]);
-  } else {
-    selectObject("gw", "gw");
-  }
-};
 $("#copyAddr").onclick = () => {
-  const s = STATE.settings;
-  const url = `http://${s.listen_host}:${s.listen_port}/v1/`;
-  navigator.clipboard.writeText(url);
+  const s = STATE.settings || {};
+  const url = `http://${s.listen_host || "127.0.0.1"}:${s.listen_port || 10110}/v1/`;
+  navigator.clipboard.writeText(url).catch(() => {});
   $("#copyAddr").textContent = "已复制";
   setTimeout(() => ($("#copyAddr").textContent = "复制地址"), 1200);
 };
-
 $("#logClear").onclick = () => ($("#logBody").innerHTML = "");
-$("#logBody").addEventListener("scroll", (e) => {
-  const b = e.target;
+$("#logFilters").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-proto]");
+  if (!b) return;
+  logFilter = b.dataset.proto;
+  $$("#logFilters .chip").forEach((c) => c.classList.toggle("on", c === b));
+  $$("#logBody > div").forEach((line) => {
+    line.classList.toggle("hidden-line", logFilter !== "all" && line.dataset.proto !== logFilter);
+  });
+});
+$("#logBody").addEventListener("scroll", (ev) => {
+  const b = ev.target;
   if (b.scrollTop + b.clientHeight < b.scrollHeight - 8) $("#logFollow").checked = false;
 });
-
 $("#stage").addEventListener("click", (ev) => {
-  const ignore = [".node", ".inline-card", ".gw-console", ".dirty-bar", ".drawer-toggle"];
-  // 目标已被重绘摘掉时不要当成"点空白"（否则点某个会重绘自己的控件就误触取消选中）
   if (ev.target && !ev.target.isConnected) return;
-  if (ignore.some((s) => ev.target.closest(s))) return;
+  if (ev.target.closest(".card, .chamber, .lane-head, .dirty-bar, .legend, .lane-slots, #wireTip")) return;
   deselect();
-});
-
-window.addEventListener("resize", () => {
-  renderTopology();
-  renderPanels();
 });
 window.addEventListener("keydown", async (ev) => {
   if (ev.key !== "Escape") return;
+  if (poolMenu) {
+    poolMenu.remove();
+    poolMenu = null;
+    return;
+  }
   if (!(await guard())) return;
   selected = null;
   draft = null;
-  renderTopology();
-  renderPanels();
+  renderLanes();
+  renderDrawer();
 });
+window.addEventListener("resize", () => requestAnimationFrame(layoutWires));
 
-// ---------- 启动 ----------
+// 上游右边缘拖动把手：左右拖动统一改 --up-w（所有泳道一起动），双击恢复默认
+(() => {
+  let drag = null;
+  let raf = 0;
+  const schedule = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      layoutWires();
+    });
+  };
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  document.addEventListener("pointerdown", (ev) => {
+    const resizer = ev.target && ev.target.closest ? ev.target.closest(".up-resizer") : null;
+    if (!resizer || (ev.button !== undefined && ev.button !== 0)) return;
+    const stack = document.querySelector("#lanes .lanes-stack");
+    const pool = document.querySelector("#lanes .lane .pool-up");
+    const bounds = upColBounds();
+    if (!stack || !pool || !bounds) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    drag = {
+      resizer, stack, bounds,
+      startX: ev.clientX,
+      startW: pool.getBoundingClientRect().width,
+      moved: false,
+    };
+    resizer.classList.add("dragging");
+    document.body.classList.add("col-resizing");
+    try { resizer.setPointerCapture(ev.pointerId); } catch (_) {}
+  });
+  document.addEventListener("pointermove", (ev) => {
+    if (!drag) return;
+    const dx = ev.clientX - drag.startX;
+    if (Math.abs(dx) > 1) drag.moved = true;
+    const w = Math.round(clamp(drag.startW + dx, drag.bounds.minW, drag.bounds.maxW));
+    upColPref = w;
+    drag.stack.style.setProperty("--up-w", w + "px");
+    schedule();
+  });
+  const endDrag = (ev) => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    d.resizer.classList.remove("dragging");
+    document.body.classList.remove("col-resizing");
+    try { d.resizer.releasePointerCapture(ev.pointerId); } catch (_) {}
+    if (d.moved) {
+      try { localStorage.setItem("ha.upColW", String(upColPref)); } catch (_) {}
+    }
+    schedule();
+  };
+  document.addEventListener("pointerup", endDrag);
+  document.addEventListener("pointercancel", endDrag);
+  document.addEventListener("dblclick", (ev) => {
+    const resizer = ev.target && ev.target.closest ? ev.target.closest(".up-resizer") : null;
+    if (!resizer) return;
+    ev.preventDefault();
+    upColPref = 0;
+    try { localStorage.removeItem("ha.upColW"); } catch (_) {}
+    const stack = document.querySelector("#lanes .lanes-stack");
+    if (stack) stack.style.removeProperty("--up-w");
+    layoutWires();
+    toast("已恢复默认宽度");
+  });
+})();
 
-// 上下分隔条：拖动调整画布与日志窗格的高度比例
+// 泳道滚动时重算连线坐标
+$("#lanes").addEventListener("scroll", () => requestAnimationFrame(layoutWires), { passive: true });
+
+// 悬停联动高亮：鼠标移到通道卡片 / 闸室 → 相关线路、同组通道与区域一起高亮，其余压暗
+(() => {
+  const lanes = $("#lanes");
+  if (!lanes) return;
+  const ctxFromTarget = (t) => {
+    if (!t || !t.closest) return null;
+    const card = t.closest(".card.up, .card.down");
+    if (card) {
+      if (!card.dataset.id || card.classList.contains("add")) return null;
+      if (card.classList.contains("up")) {
+        const u = (STATE.upstreams || []).find((x) => x.id === card.dataset.id);
+        return u ? { kind: "up", gk: groupKeyOf(u) } : null;
+      }
+      return { kind: "key", id: card.dataset.id };
+    }
+    const ch = t.closest(".chamber");
+    if (ch && ch.dataset.proto) return { kind: "proto", proto: ch.dataset.proto };
+    return null;
+  };
+  const sameTarget = (a, b) => {
+    if (!a || !b || !a.closest || !b.closest) return false;
+    const ca = a.closest(".card.up, .card.down, .chamber");
+    const cb = b.closest(".card.up, .card.down, .chamber");
+    return !!ca && ca === cb;
+  };
+  lanes.addEventListener("pointerover", (ev) => {
+    const ctx = ctxFromTarget(ev.target);
+    if (ctx) setHoverHL(ctx);
+  });
+  lanes.addEventListener("pointerout", (ev) => {
+    if (!ctxFromTarget(ev.target)) return;
+    const to = ev.relatedTarget;
+    if (sameTarget(ev.target, to)) return;
+    if (to && to.closest && to.closest(".wire, .link-contact")) return; // 交给线条接管
+    setHoverHL(null);
+  });
+})();
+
+// 上下分隔条
 (() => {
   const sp = $("#splitter");
   if (!sp) return;
-  // 画布最小高度：上游 / 网关 / 下游三行至少要放得下，
-  // 再矮就会挤到日志面板上面去。
-  const MIN_STAGE = 360;
-  function chromeH() {
-    const tb = document.querySelector(".topbar");
-    const desc = document.querySelector(".topbar-desc");
-    return (tb ? tb.offsetHeight : 0) + (desc ? desc.offsetHeight : 0) + sp.offsetHeight;
-  }
+  const MIN_STAGE = 300;
   function maxLogH() {
-    return Math.max(80, window.innerHeight - chromeH() - MIN_STAGE);
+    return Math.max(80, window.innerHeight - 80 - sp.offsetHeight - MIN_STAGE);
   }
   function setLogH(h) {
     const v = Math.round(Math.max(80, Math.min(h, maxLogH())));
@@ -2395,878 +3829,60 @@ window.addEventListener("keydown", async (ev) => {
   const saved = localStorage.getItem("ha.logH");
   if (saved) setLogH(Number(saved));
   let dragging = false;
-  let pending = false;
   sp.addEventListener("pointerdown", (e) => {
     dragging = true;
     sp.classList.add("dragging");
-    try {
-      sp.setPointerCapture(e.pointerId);
-    } catch (err) {}
+    try { sp.setPointerCapture(e.pointerId); } catch (err) {}
     e.preventDefault();
   });
   sp.addEventListener("pointermove", (e) => {
     if (!dragging) return;
     const rect = $("#logpane").getBoundingClientRect();
     setLogH(rect.bottom - e.clientY);
-    if (!pending) {
-      pending = true;
-      requestAnimationFrame(() => {
-        pending = false;
-        renderTopology();
-      });
-    }
+    requestAnimationFrame(layoutWires);
   });
   const stop = (e) => {
     if (!dragging) return;
     dragging = false;
     sp.classList.remove("dragging");
-    try {
-      sp.releasePointerCapture(e.pointerId);
-    } catch (err) {}
+    try { sp.releasePointerCapture(e.pointerId); } catch (err) {}
+    requestAnimationFrame(layoutWires);
   };
   sp.addEventListener("pointerup", stop);
   sp.addEventListener("pointercancel", stop);
-  // 窗口变了，之前存的高度可能已经超出上限，收回来
-  window.addEventListener("resize", () => {
-    const cur = parseInt(
-      getComputedStyle(document.documentElement).getPropertyValue("--log-h"),
-      10
-    );
-    if (Number.isFinite(cur)) setLogH(cur);
-  });
 })();
 
-// ---------- 连线动画（流动虚线 + 请求数据球） ----------
-//
-// 两套独立机制：
-//   1) 链路流动 —— CSS stroke-dashoffset，颜色表达健康态（up/degraded/down/ghost）
-//   2) 请求数据球 —— JS rAF + path.getPointAtLength()，沿连线跑的小球
-//
-// 关键约束：数据球不参与 lastStateSig 的拓扑签名。
-// 请求数一变就整图重绘会抵消已有的增量渲染优势，所以这里独立同步。
-
-const flowSystem = (() => {
-  const MAX_BALLS = 24;      // 全局上限
-  const MAX_PER_EDGE = 4;    // 单条连线上限
-  const MIN_SPACING = 36;    // 同一条线上两个球的最小间距（px）
-  const RADIUS = 5.5; // 基础半径；实际按线的粗细放大
-  const SPEED = 110;         // px/s
-  const EXIT_MS = 420;
-  const FLASH_MS = 110;
-  const MAX_DELTA = 50;      // 帧间隔截断，避免从后台切回来时球突然跳一大段
-
-  let svg = null;
-  let layer = null;
-  let streamLayer = null;
-  const balls = [];
-  const streams = new Map(); // edgeId -> {halo, core, count}
-  const exits = [];          // 正在收束的流体
-  const pulses = [];         // 失败/取消的即时闪点
-  const pendingExit = new Map(); // edgeId -> {kind, at}
-  let edges = []; // 当前这一帧的连线（edgeId -> path 元素）
-  const lastHeat = new Map();
-  let rafId = 0;
-  let lastTime = null;
-  let idleFrames = 0;
-  let enabled = true;        // 用户开关（顶栏「动画」）
-  let speedMul = 1;          // 用户速度滑块
-  let destroyed = false;
-
-  const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-
-  function hasTransientMotion() {
-    if (exits.length || pulses.length) return true;
-    for (const ball of balls) {
-      if (ball.state !== "pooled") return true;
-    }
-    return false;
-  }
-
-  function hasMotion() {
-    if (streams.size) {
-      for (const rec of streams.values()) {
-        if (rec.count > 0) return true;
-      }
-    }
-    return hasTransientMotion();
-  }
-
-  function ensureLayer(targetSvg) {
-    if (targetSvg) svg = targetSvg;
-    if (!svg) return null;
-    if (!streamLayer) {
-      streamLayer = document.createElementNS(SVG_NS, "g");
-      streamLayer.setAttribute("class", "stream-layer");
-      streamLayer.setAttribute("aria-hidden", "true");
-    }
-    if (!layer) {
-      layer = document.createElementNS(SVG_NS, "g");
-      layer.setAttribute("class", "flow-layer");
-      layer.setAttribute("aria-hidden", "true");
-    }
-    // renderWires 每次都会把基础连线追加到 SVG 末尾；两层必须整体保持在
-    // 连线之后，否则流体可能被基础线压住。只在顺序不对时移动，避免每帧重排。
-    if (
-      streamLayer.parentNode !== svg ||
-      layer.parentNode !== svg ||
-      streamLayer.nextElementSibling !== layer ||
-      svg.lastElementChild !== layer
-    ) {
-      svg.appendChild(streamLayer);
-      svg.appendChild(layer);
-    }
-    return layer;
-  }
-
-  function makeStream(edgeId) {
-    if (!streamLayer) return null;
-    const halo = document.createElementNS(SVG_NS, "path");
-    halo.setAttribute("class", "flow-stream flow-stream-halo");
-    const core = document.createElementNS(SVG_NS, "path");
-    core.setAttribute("class", "flow-stream flow-stream-core");
-    streamLayer.appendChild(halo);
-    streamLayer.appendChild(core);
-    const rec = { halo, core, count: 0 };
-    streams.set(edgeId, rec);
-    return rec;
-  }
-
-  function updateStreamGeometry(rec, edge) {
-    if (!rec || !edge || !edge.path) return;
-    const d = edge.path.getAttribute("d") || "";
-    rec.halo.setAttribute("d", d);
-    rec.core.setAttribute("d", d);
-  }
-
-  function applyStreamStyle(rec) {
-    const on = rec.count > 0;
-    rec.halo.style.display = on ? "" : "none";
-    rec.core.style.display = on ? "" : "none";
-    rec.halo.style.opacity = Math.min(0.55, 0.22 + rec.count * 0.08);
-    rec.core.style.opacity = Math.min(1, 0.76 + rec.count * 0.08);
-    rec.core.style.strokeWidth = String(Math.min(4.2, 2.4 + rec.count * 0.45));
-  }
-
-  function startStreamExit(edge, kind) {
-    if (!edge || !edge.path || !streamLayer) return;
-    const node = document.createElementNS(SVG_NS, "path");
-    const fail = kind === "fail" || kind === "cancel";
-    node.setAttribute(
-      "class",
-      "flow-stream-exit" + (kind === "fail" ? " is-fail" : kind === "cancel" ? " is-cancel" : "")
-    );
-    node.setAttribute("d", edge.path.getAttribute("d") || "");
-    node.setAttribute("pathLength", "1");
-    node.setAttribute("stroke-dasharray", "1 1");
-    node.setAttribute("stroke-dashoffset", "0");
-    node.setAttribute("opacity", "0.95");
-    streamLayer.appendChild(node);
-    exits.push({ node, kind, elapsed: 0, fail, edgeId: edge.id });
-  }
-
-  function noteExit(edgeId, kind) {
-    if (!edgeId) return;
-    pendingExit.set(edgeId, { kind: kind || "done", at: performance.now() });
-  }
-
-  function consumeExit(edgeId) {
-    const p = pendingExit.get(edgeId);
-    if (!p) return "done";
-    pendingExit.delete(edgeId);
-    return performance.now() - p.at < 2500 ? p.kind : "done";
-  }
-
-  function failurePulse(edgeId, kind) {
-    if (destroyed || motionQuery.matches || document.hidden || !enabled) return;
-    const edge = edges.find((e) => e.id === edgeId);
-    if (!edge || !edge.path) return;
-    const ball = edgeBalls(edgeId)[0];
-    let cx = 0;
-    let cy = 0;
-    if (ball && ball.path) {
-      cx = Number(ball.node.getAttribute("cx") || 0);
-      cy = Number(ball.node.getAttribute("cy") || 0);
-    } else if (edge && edge.path) {
-      let len = 0;
-      try {
-        len = edge.path.getTotalLength();
-      } catch (e) {
-        return;
-      }
-      if (!len) return;
-      const pt = edge.path.getPointAtLength(len / 2);
-      cx = pt.x;
-      cy = pt.y;
-    }
-    const node = document.createElementNS(SVG_NS, "circle");
-    node.setAttribute(
-      "class",
-      "flow-impact " + (kind === "cancel" ? "is-cancel" : "is-fail")
-    );
-    node.setAttribute("cx", String(cx));
-    node.setAttribute("cy", String(cy));
-    node.setAttribute("r", "7");
-    node.setAttribute("opacity", "0.95");
-    ensureLayer().appendChild(node);
-    pulses.push({ node, elapsed: 0, kind });
-    ensureRunning();
-  }
-
-  function createBall() {
-    if (balls.length >= MAX_BALLS) return null;
-    const node = document.createElementNS(SVG_NS, "circle");
-    node.setAttribute("r", String(RADIUS));
-    node.setAttribute("cx", "0");
-    node.setAttribute("cy", "0");
-    node.setAttribute("opacity", "0");
-    node.setAttribute("class", "flow-ball");
-    ensureLayer().appendChild(node);
-    const ball = {
-      node,
-      state: "pooled", // pooled -> active -> fading -> pooled
-      edgeId: null,
-      path: null,
-      pathLength: 0,
-      distance: 0,
-      dir: 1,
-      fadeElapsed: 0,
-      exitElapsed: 0,
-      exitKind: "done",
-      baseR: RADIUS,
-      onComplete: null,
-    };
-    balls.push(ball);
-    return ball;
-  }
-
-  function resetBall(ball) {
-    ball.state = "pooled";
-    ball.edgeId = null;
-    ball.path = null;
-    ball.pathLength = 0;
-    ball.distance = 0;
-    ball.dir = 1;
-    ball.fadeElapsed = 0;
-    ball.exitElapsed = 0;
-    ball.exitKind = "done";
-    ball.baseR = RADIUS;
-    ball.onComplete = null;
-    ball.node.setAttribute("opacity", "0");
-    ball.node.style.display = "none";
-    ball.node.setAttribute("class", "flow-ball");
-  }
-
-  // 一条边当前的流量性质。排除状态可能在球跑的中途才发生，
-  // 所以每帧都重新判定，不在生成时定死。
-  function edgeFlowKind(edge) {
-    if (!edge) return "normal";
-    if (edge.kind === "up") return upFlowKind(edge.owner);
-    return "down";
-  }
-
-  function ballClass(kind) {
-    if (kind === "residual") return "flow-ball is-active flow-ball-residual";
-    if (kind === "locked") return "flow-ball is-active flow-ball-locked";
-    return "flow-ball is-active";
-  }
-
-  function positionOnPath(ball) {
-    return ball.dir > 0 ? ball.distance : ball.pathLength - ball.distance;
-  }
-
-  function updatePosition(ball) {
-    const t = Math.max(0, Math.min(ball.pathLength, positionOnPath(ball)));
-    const pt = ball.path.getPointAtLength(t);
-    ball.node.setAttribute("cx", pt.x);
-    ball.node.setAttribute("cy", pt.y);
-  }
-
-  function edgeBalls(edgeId) {
-    return balls.filter(
-      (b) => (b.state === "active" || b.state === "exiting") && b.edgeId === edgeId
-    );
-  }
-
-  function canPlace(edgeId, position) {
-    if (edgeBalls(edgeId).length >= MAX_PER_EDGE) return false;
-    for (const b of edgeBalls(edgeId)) {
-      if (Math.abs(position - positionOnPath(b)) < MIN_SPACING) return false;
-    }
-    return true;
-  }
-
-  function findSpawn(edgeId, dir, pathLength) {
-    for (const d of [0, MIN_SPACING, MIN_SPACING * 2, MIN_SPACING * 3, MIN_SPACING * 4]) {
-      if (d >= pathLength) continue;
-      const pos = dir > 0 ? d : pathLength - d;
-      if (canPlace(edgeId, pos)) return d;
-    }
-    return null;
-  }
-
-  function spawnBall(edgeId, dir, onComplete) {
-    if (destroyed || !enabled || motionQuery.matches || document.hidden) return null;
-    const edge = wireEdges.find((e) => e.id === edgeId);
-    if (!edge || !edge.path || !edge.path.isConnected) return null;
-    let pathLength = 0;
-    try {
-      pathLength = edge.path.getTotalLength();
-    } catch (e) {
-      return null;
-    }
-    if (!pathLength || !isFinite(pathLength)) return null;
-    if (balls.filter((b) => b.state !== "pooled").length >= MAX_BALLS) return null;
-    dir = dir < 0 ? -1 : 1;
-    const d = findSpawn(edgeId, dir, pathLength);
-    if (d === null) return null;
-    const ball = balls.find((b) => b.state === "pooled") || createBall();
-    if (!ball) return null;
-    // 球大小跟线的粗细走：线本身越粗（锁定/当前通道），球越大；
-    // 不用 computedStyle，免得"传输中变亮"时球在半路突然变大
-    let r = RADIUS;
-    try {
-      const cls = edge.path.classList || { contains: () => false };
-      const thick =
-        cls.contains("wire-flow-locked") || cls.contains("wire-flow-active");
-      r = thick ? 6.5 : RADIUS;
-    } catch (e) {
-      /* 取不到就用默认值 */
-    }
-    ball.node.setAttribute("r", String(r));
-    ball.baseR = r;
-    ball.state = "active";
-    ball.edgeId = edgeId;
-    ball.path = edge.path;
-    ball.pathLength = pathLength;
-    ball.distance = d;
-    ball.dir = dir;
-    ball.fadeElapsed = 0;
-    ball.onComplete = typeof onComplete === "function" ? onComplete : null;
-    ball.node.style.display = "";
-    ball.node.setAttribute("opacity", "0.95");
-    ball.node.setAttribute("class", ballClass(edgeFlowKind(edge)));
-    updatePosition(ball);
-    ensureRunning();
-    return ball;
-  }
-
-  function releaseBall(ball, kind) {
-    if (!ball || ball.state !== "active") return;
-    ball.state = "exiting";
-    ball.exitElapsed = 0;
-    ball.exitKind = kind || "done";
-    const fail = ball.exitKind === "fail" || ball.exitKind === "cancel";
-    ball.node.setAttribute(
-      "class",
-      "flow-ball is-exiting" + (ball.exitKind === "fail" ? " is-fail" : ball.exitKind === "cancel" ? " is-cancel" : "")
-    );
-    ball.node.setAttribute("r", String(ball.baseR));
-    ball.onComplete = null;
-  }
-
-  function finishBall(ball) {
-    const cb = ball.onComplete;
-    releaseBall(ball, "done");
-    if (typeof cb === "function") setTimeout(cb, 0);
-  }
-
-  function tick(now) {
-    rafId = 0;
-    if (!enabled || motionQuery.matches || document.hidden) return;
-    if (lastTime === null) lastTime = now;
-    const dt = Math.min(MAX_DELTA, now - lastTime);
-    lastTime = now;
-    for (const ball of balls) {
-      if (ball.state === "active") {
-        ball.distance += (SPEED * speedMul * dt) / 1000;
-        if (ball.distance >= ball.pathLength) {
-          finishBall(ball);
-          continue;
-        }
-        updatePosition(ball);
-      } else if (ball.state === "fading") {
-        ball.fadeElapsed += dt;
-        const p = Math.min(1, ball.fadeElapsed / EXIT_MS);
-        ball.node.setAttribute("opacity", String(0.95 * (1 - p)));
-        if (p >= 1) resetBall(ball);
-      } else if (ball.state === "exiting") {
-        ball.exitElapsed += dt;
-        const p = Math.min(1, ball.exitElapsed / EXIT_MS);
-        const fail = ball.exitKind === "fail" || ball.exitKind === "cancel";
-        let r;
-        if (fail && ball.exitElapsed < FLASH_MS) {
-          const fp = Math.min(1, ball.exitElapsed / FLASH_MS);
-          r = ball.baseR * (1 + 0.45 * Math.sin(fp * Math.PI * 0.5));
-        } else {
-          r = ball.baseR * Math.max(0, 1 - p);
-        }
-        ball.node.setAttribute("r", String(r));
-        ball.node.setAttribute("opacity", String(0.95 * (1 - p)));
-        if (p >= 1) resetBall(ball);
-      }
-    }
-    for (let i = exits.length - 1; i >= 0; i--) {
-      const ex = exits[i];
-      ex.elapsed += dt;
-      const p = Math.min(1, ex.elapsed / EXIT_MS);
-      const shrink = ex.fail ? Math.max(0, (p - FLASH_MS / EXIT_MS) / (1 - FLASH_MS / EXIT_MS)) : p;
-      ex.node.setAttribute("stroke-dasharray", `${Math.max(0, 1 - shrink)} 1`);
-      ex.node.setAttribute("stroke-dashoffset", String(-shrink));
-      ex.node.setAttribute("opacity", String(0.95 * (1 - p)));
-      if (p >= 1) {
-        ex.node.remove();
-        exits.splice(i, 1);
-      }
-    }
-    for (let i = pulses.length - 1; i >= 0; i--) {
-      const pu = pulses[i];
-      pu.elapsed += dt;
-      const p = Math.min(1, pu.elapsed / EXIT_MS);
-      const pulse = p < 0.25 ? 1 + (p / 0.25) * 0.9 : 1.9 * (1 - (p - 0.25) / 0.75);
-      pu.node.setAttribute("r", String(Math.max(0.5, 7 * pulse)));
-      pu.node.setAttribute("opacity", String(0.9 * (1 - p)));
-      if (p >= 1) {
-        pu.node.remove();
-        pulses.splice(i, 1);
-      }
-    }
-    if (hasTransientMotion()) {
-      idleFrames = 0;
-      updateHeat();
-    } else {
-      if (idleFrames === 0) updateHeat(true);
-      if (++idleFrames >= 30) {
-        lastTime = null;
-        return;
-      }
-    }
-    rafId = requestAnimationFrame(tick);
-  }
-
-  // 传输态联动：有球在跑的线变亮；下游线的亮度是上面各线的"或"
-  function updateHeat(force) {
-    if (!edges.length) return;
-    const hot = new Set();
-    const residual = new Set();
-    const streaming = new Set();
-    for (const [edgeId, rec] of streams) {
-      if (rec.count > 0) streaming.add(edgeId);
-    }
-    for (const b of balls) {
-      if (b.state !== "active" || !b.edgeId) continue;
-      const e = edges.find((x) => x.id === b.edgeId);
-      const kind = edgeFlowKind(e);
-      if (kind === "residual") residual.add(b.edgeId);
-      else hot.add(b.edgeId);
-    }
-    // 球可能是在"排除"生效之前生成的，这里逐帧重新着色
-    refreshBallKinds();
-    let upHot = 0;
-    let upResidual = 0;
-    const levels = new Map();
-    for (const e of edges) {
-      if (e.kind === "up") {
-        // 3 = 排空流量（已排除但还有请求在途），不计入正常亮线
-        const lv = hot.has(e.id) || streaming.has(e.id) ? 1 : residual.has(e.id) ? 3 : 0;
-        levels.set(e.id, lv);
-        if (lv === 1) upHot++;
-        else if (lv === 3) upResidual++;
-      }
-    }
-    for (const e of edges) {
-      if (e.kind === "down") {
-        // 下游自己的流式状态优先；否则沿用上面各线的“或”。
-        if (streaming.has(e.id)) levels.set(e.id, 1);
-        else if (hot.has(e.id)) levels.set(e.id, 1);
-        // 上面只要有一条在传，下游就在传；两条以上同时传，下游更亮
-        else if (upHot > 0) levels.set(e.id, upHot > 1 ? 2 : 1);
-        else if (upResidual > 0) levels.set(e.id, 3);
-        else levels.set(e.id, 0);
-      }
-    }
-    for (const e of edges) {
-      const lv = levels.get(e.id) || 0;
-      if (!force && lastHeat.get(e.id) === lv) continue;
-      lastHeat.set(e.id, lv);
-      const p = e.path;
-      if (!p || !p.classList) continue;
-      p.classList.toggle("wire-hot", lv === 1);
-      p.classList.toggle("wire-hot2", lv === 2);
-      p.classList.toggle("wire-residual", lv === 3);
-    }
-  }
-
-  // 给正在跑的球重新定性：排空流量用独立颜色，不伪装成正常流量
-  function refreshBallKinds() {
-    const upNormal = new Set();
-    const upResidual = new Set();
-    for (const b of balls) {
-      if (b.state !== "active" || !b.edgeId) continue;
-      const e = edges.find((x) => x.id === b.edgeId);
-      if (!e || e.kind !== "up") continue;
-      if (edgeFlowKind(e) === "residual") upResidual.add(b.edgeId);
-      else upNormal.add(b.edgeId);
-    }
-    for (const b of balls) {
-      if (b.state !== "active" || !b.edgeId) continue;
-      const e = edges.find((x) => x.id === b.edgeId);
-      if (!e) continue;
-      let kind = edgeFlowKind(e);
-      if (e.kind === "down") {
-        // 下游：上面有正常流量就是正常；只有排空流量时才跟着显示排空
-        kind = upNormal.size ? "normal" : upResidual.size ? "residual" : "normal";
-      }
-      const cls = ballClass(kind);
-      if (b.node.getAttribute("class") !== cls) b.node.setAttribute("class", cls);
-    }
-  }
-
-  function ensureRunning() {
-    const active =
-      enabled && !motionQuery.matches && !document.hidden && hasMotion();
-    const shouldTick =
-      enabled && !motionQuery.matches && !document.hidden && hasTransientMotion();
-    if (svg) svg.classList.toggle("anim-active", active);
-    if (shouldTick && !rafId) {
-      lastTime = null;
-      idleFrames = 0;
-      rafId = requestAnimationFrame(tick);
-    } else if (!shouldTick && rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-      lastTime = null;
-    }
-  }
-
-  function setPaths(nextEdges, targetSvg) {
-    // path 元素是池化复用的，位置随时会变；这里只登记 id -> 元素，
-    // 每帧真正取坐标时都从元素上重新算长度。
-    ensureLayer(targetSvg);
-    edges = nextEdges;
-    for (const [edgeId, rec] of streams) {
-      const edge = nextEdges.find((e) => e.id === edgeId);
-      if (!edge) {
-        rec.halo.remove();
-        rec.core.remove();
-        streams.delete(edgeId);
-        continue;
-      }
-      updateStreamGeometry(rec, edge);
-    }
-    for (const ex of exits) {
-      const edge = nextEdges.find((e) => e.id === ex.edgeId);
-      if (edge) ex.node.setAttribute("d", edge.path.getAttribute("d") || "");
-    }
-    for (const ball of balls) {
-      if (ball.state === "pooled") continue;
-      const edge = nextEdges.find((e) => e.id === ball.edgeId);
-      if (!edge || !edge.path || !edge.path.isConnected) {
-        releaseBall(ball);
-        continue;
-      }
-      ball.path = edge.path;
-      try {
-        ball.pathLength = edge.path.getTotalLength();
-        ball.distance = Math.min(ball.distance, ball.pathLength);
-      } catch (e) {
-        releaseBall(ball);
-      }
-    }
-  }
-
-  function setEnabled(on) {
-    enabled = !!on;
-    if (!enabled) {
-      for (const ball of balls) resetBall(ball);
-      for (const rec of streams.values()) {
-        rec.count = 0;
-        applyStreamStyle(rec);
-      }
-      for (const ex of exits) ex.node.remove();
-      exits.length = 0;
-      for (const pu of pulses) pu.node.remove();
-      pulses.length = 0;
-      if (layer) layer.style.display = "none";
-      if (streamLayer) streamLayer.style.display = "none";
-    } else {
-      if (layer) layer.style.display = "";
-      if (streamLayer) streamLayer.style.display = "";
-    }
-    updateHeat(true);
-    ensureRunning();
-  }
-
-  function refreshHeat() {
-    updateHeat(true);
-  }
-
-  function isEnabled() {
-    return enabled;
-  }
-
-  function setSpeed(mul) {
-    speedMul = Math.max(0.25, Math.min(3, Number(mul) || 1));
-  }
-
-  function countActive(edgeId) {
-    return balls.filter((b) => b.state === "active" && b.edgeId === edgeId).length;
-  }
-
-  // 目标数量下降时，淡出多余的球（优先回收走得最远的）
-  function releaseEdge(edgeId, keep, kind) {
-    if (kind === undefined) kind = consumeExit(edgeId);
-    const list = balls
-      .filter((b) => b.state === "active" && b.edgeId === edgeId)
-      .sort((a, b) => b.distance - a.distance);
-    let n = Math.max(0, list.length - keep);
-    for (const b of list) {
-      if (n <= 0) break;
-      releaseBall(b, kind);
-      n--;
-    }
-  }
-
-  function syncStreams(edgeId, want, kind) {
-    const edge = edges.find((e) => e.id === edgeId);
-    if (!edge) return;
-    let rec = streams.get(edgeId);
-    if (!rec) rec = makeStream(edgeId);
-    if (!rec) return;
-    updateStreamGeometry(rec, edge);
-    const next = Math.max(0, Math.min(MAX_PER_EDGE, Math.round(want || 0)));
-    if (next < rec.count) {
-      const n = rec.count - next;
-      for (let i = 0; i < n; i++) startStreamExit(edge, kind);
-    }
-    rec.count = next;
-    applyStreamStyle(rec);
-    updateHeat(true);
-    if (next > 0) ensureRunning();
-  }
-
-  function syncEdge(edgeId, wantBalls, wantStreams) {
-    if (destroyed || !enabled || motionQuery.matches || document.hidden) return;
-    const edge = edges.find((e) => e.id === edgeId);
-    if (!edge) return;
-    // 退出类型只消费一次，小球和流体共用同一次事件。
-    const kind = consumeExit(edgeId);
-    const have = countActive(edgeId);
-    const want = Math.max(0, Math.min(MAX_PER_EDGE, Math.round(wantBalls || 0)));
-    if (have < want) {
-      for (let i = have; i < want; i++) spawnBall(edgeId, 1);
-    } else if (have > want) {
-      releaseEdge(edgeId, want, kind);
-    }
-    syncStreams(edgeId, wantStreams, kind);
-    ensureRunning();
-  }
-
-  document.addEventListener("visibilitychange", () => {
-    ensureRunning();
-  });
-
-  return {
-    spawnBall,
-    setPaths,
-    setEnabled,
-    isEnabled,
-    ensureRunning,
-    countActive,
-    releaseEdge,
-    setSpeed,
-    refreshHeat,
-    noteExit,
-    consumeExit,
-    failurePulse,
-    syncEdge,
-  };
-})();
-
-// 装饰动画只用于后端指标完全拿不到时的兜底。
-const decorativeFlow = (() => {
-  const MIN_INTERVAL = 1400;
-  const MAX_INTERVAL = 2800;
-  let timer = 0;
-  let running = false;
-
-  function allowed() {
-    return running && !document.hidden && flowSystem.isEnabled();
-  }
-
-  function pick(list) {
-    return list.length ? list[Math.floor(Math.random() * list.length)] : null;
-  }
-
-  function upEdges() {
-    // 排除且在途请求已排空的通道，不再生成装饰性流量；
-    // 锁定通道即使被排除也仍然可用（锁定优先）
-    const usable = wireEdges.filter(
-      (e) => e.kind === "up" && e.health !== "down" && upFlowKind(e.owner) !== "residual"
-    );
-    const active = usable.filter((e) => e.owner === activeUpstream);
-    // 没有明确的活跃通道时，就在所有可用通道里挑一条，别让动画空转
-    return active.length ? active : usable;
-  }
-
-  function downEdges() {
-    return wireEdges.filter((e) => e.kind === "down");
-  }
-
-  function pulse() {
-    timer = 0;
-    if (!allowed()) return;
-    const up = pick(upEdges());
-    if (up) {
-      const down = pick(downEdges());
-      flowSystem.spawnBall(up.id, 1, () => {
-        if (down && allowed()) flowSystem.spawnBall(down.id, 1);
-      });
-    }
-    schedule();
-  }
-
-  function schedule() {
-    if (!allowed() || timer) return;
-    timer = setTimeout(pulse, MIN_INTERVAL + Math.random() * (MAX_INTERVAL - MIN_INTERVAL));
-  }
-
-  function start() {
-    running = true;
-    if (timer) clearTimeout(timer);
-    timer = 0;
-    schedule();
-  }
-
-  function stop() {
-    running = false;
-    if (timer) clearTimeout(timer);
-    timer = 0;
-  }
-
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) stop();
-    else schedule();
-  });
-
-  return { start, stop };
-})();
-
-// 流量驱动：等待首包用小球的；流式回包用流体。
-// 上方的 inflight 到首包为止；streaming 覆盖整个回包周期。
-const flowDriver = (() => {
-  const MAX_PER_EDGE = 4;
-
-  function sync(metrics) {
-    if (!metrics) {
-      decorativeFlow.start();
-      return;
-    }
-    decorativeFlow.stop();
-    if (!flowSystem.isEnabled()) return;
-    const clientMap = metrics.clients || {};
-    for (const e of wireEdges) {
-      let wantBalls = 0;
-      let wantStreams = 0;
-      if (e.kind === "up") {
-        const u = (metrics.upstreams || {})[e.owner] || {};
-        wantBalls = Math.min(MAX_PER_EDGE, Math.round(u.inflight || 0));
-        wantStreams = Math.min(MAX_PER_EDGE, Math.round(u.streaming || 0));
-      } else if (e.kind === "down") {
-        const c = clientMap[e.owner] || {};
-        wantBalls = Math.min(MAX_PER_EDGE, Math.round(c.waiting || 0));
-        wantStreams = Math.min(MAX_PER_EDGE, Math.round(c.streaming || 0));
-      }
-      flowSystem.syncEdge(e.id, wantBalls, wantStreams);
-    }
-  }
-
-  function events(events) {
-    (events || []).forEach((e) => {
-      const edge = e.upstream ? "up:" + e.upstream : "";
-      const downEdge = e.client ? "down:" + e.client : "";
-      if (e.kind === "fail" || e.kind === "cancel") {
-        if (edge) {
-          flowSystem.noteExit(edge, e.kind);
-          flowSystem.failurePulse(edge, e.kind);
-        }
-        if (downEdge) {
-          flowSystem.noteExit(downEdge, e.kind);
-          flowSystem.failurePulse(downEdge, e.kind);
-        }
-      } else if (e.kind === "done") {
-        if (edge) flowSystem.noteExit(edge, "done");
-        if (downEdge) flowSystem.noteExit(downEdge, "done");
-      }
-    });
-  }
-
-  return { sync, events };
-})();
-
-async function loadFlow() {
-  if (flowLoading || document.hidden) return;
-  flowLoading = true;
-  try {
-    const res = await api("/api/flow?since=" + flowSeen);
-    lastFlowMetrics = res.metrics;
-    const lastSeq = Number(res.last_seq) || 0;
-    // 网关重启后 seq 会从 0 重新计数；不能让旧游标把新事件永久挡住。
-    if (lastSeq < flowSeen) {
-      flowSeen = 0;
-      flowReady = false;
-    }
-    if (flowReady) {
-      flowDriver.events(res.events);
-    }
-    flowSeen = Math.max(flowSeen, lastSeq);
-    flowReady = true;
-    flowDriver.sync(res.metrics);
-    flowSystem.ensureRunning();
-  } catch (e) {
-    // 短轮询失败时保持游标，下次继续从原位置取。
-  } finally {
-    flowLoading = false;
-  }
-}
-
-// 顶栏「动画」开关：默认开，关掉后连线静止、数据球消失
 const animToggle = $("#animToggle");
 const animSpeed = $("#animSpeed");
-
-function applyAnimSpeed(v) {
-  const mul = Math.max(0.25, Math.min(3, Number(v) || 1));
-  document.documentElement.style.setProperty("--anim-speed", String(mul));
-  flowSystem.setSpeed(mul);
-}
-
 animSpeed.value = localStorage.getItem("ha.animSpeed") || "1";
 applyAnimSpeed(animSpeed.value);
 animSpeed.oninput = () => {
   localStorage.setItem("ha.animSpeed", animSpeed.value);
   applyAnimSpeed(animSpeed.value);
 };
-
-function applyAnim(on) {
-  $("#wires").classList.toggle("anim-off", !on);
-  flowSystem.setEnabled(on);
-  if (!on) decorativeFlow.stop();
-}
 animToggle.checked = localStorage.getItem("ha.anim") !== "0";
 animToggle.onchange = () => {
   localStorage.setItem("ha.anim", animToggle.checked ? "1" : "0");
   applyAnim(animToggle.checked);
-  pushLog("info", "连线动画已" + (animToggle.checked ? "开启" : "关闭"));
+  pushLog("info", "动画已" + (animToggle.checked ? "开启" : "关闭"));
 };
 
-loadState();
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    flow.refreshMotion();
+    return;
+  }
+  flowReady = false;
+  catchUpFlowSilently().finally(() => {
+    loadState();
+    loadEvents();
+    flow.refreshMotion();
+  });
+});
+
 applyAnim(animToggle.checked);
+loadFlow();
+loadState();
 setInterval(loadState, 2000);
 setInterval(loadEvents, 2000);
 setInterval(loadFlow, 500);
-
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) return;
-  loadState();
-  loadEvents();
-  loadFlow();
-});
